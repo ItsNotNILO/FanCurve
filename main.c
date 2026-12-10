@@ -93,7 +93,7 @@ extern uint16_t sceNetHtons(uint16_t hostshort);
 extern int sceNetInit(void);
 extern int sceNetCtlGetInfo(int code, void *info);
 
-#define PAYLOAD_VERSION "1.04"
+#define PAYLOAD_VERSION "1.06"
 #define WORK_DIR "/data/fancurve"
 #define CONFIG_FILE WORK_DIR "/curve.ini"
 #define LOG_FILE WORK_DIR "/fancurve.log"
@@ -146,10 +146,35 @@ typedef struct {
 
 static const Curve CURVE_DEFAULT = {0, 4, 9, 14, 19, 24, 50, 1, 0};
 
+/* Presets (deltas + minimo 50). Retorna o nome do preset que bate com a
+   curva atual, ou NULL se for uma curva personalizada. */
+static const char *preset_name_for(const Curve *c)
+{
+    if (c->min_threshold != 50) return NULL;
+    int d[6] = { c->delta_below55, c->delta_55_60, c->delta_60_65,
+                 c->delta_65_70, c->delta_70_75, c->delta_above75 };
+    static const int sil[6] = {0, 2, 4, 6, 8, 10};
+    static const int pad[6] = {0, 4, 9, 14, 19, 24};
+    static const int fri[6] = {0, 6, 12, 18, 24, 30};
+    int i, ok;
+    ok = 1; for (i = 0; i < 6; i++) if (d[i] != sil[i]) ok = 0;
+    if (ok) return "Silencioso";
+    ok = 1; for (i = 0; i < 6; i++) if (d[i] != pad[i]) ok = 0;
+    if (ok) return "Padrao";
+    ok = 1; for (i = 0; i < 6; i++) if (d[i] != fri[i]) ok = 0;
+    if (ok) return "Frio";
+    return NULL;
+}
+
 /* ------------------------------------------------------------------ */
 /* Estado global                                                      */
 /* ------------------------------------------------------------------ */
 static FILE *g_log = NULL;
+/* O log e escrito pelo loop da fan E pela thread web. Sem mutex, dois
+   fprintf/fflush no mesmo FILE* ao mesmo tempo corrompem o buffer e
+   derrubam o processo (e o fclose da rotacao, pior ainda, fecha o
+   arquivo enquanto a outra thread escreve). */
+static pthread_mutex_t g_log_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int g_icc_fd = -1;
 static Curve g_curve;
 static Curve g_curve_logged; /* ultima curva registrada no log */
@@ -174,8 +199,11 @@ static volatile sig_atomic_t g_stop_requested = 0;
 /* ------------------------------------------------------------------ */
 static void log_write(const char *level, const char *fmt, ...)
 {
-    if (!g_log)
+    pthread_mutex_lock(&g_log_mutex);
+    if (!g_log) {
+        pthread_mutex_unlock(&g_log_mutex);
         return;
+    }
     char msg[512];
     va_list ap;
     va_start(ap, fmt);
@@ -203,6 +231,7 @@ static void log_write(const char *level, const char *fmt, ...)
             fflush(g_log);
         }
     }
+    pthread_mutex_unlock(&g_log_mutex);
 }
 
 static void log_hex(const char *level, const char *what, const uint8_t *b, size_t n)
@@ -1114,6 +1143,23 @@ static size_t web_page(char *buf, size_t bufsz, int saved)
     const char *modo_str = g_curve.continuous ? "continuo" : "degraus";
     int tab_val = g_curve.table28 ? 28 : 10;
 
+    /* Preset atual (para marcar o botao) e classes .on dos pills/botoes.
+       O navegador do PS4 as vezes nao mostra bem o radio marcado, entao a
+       opcao ativa fica laranja — fica claro o que esta selecionado. */
+    const char *preset = preset_name_for(&g_curve);
+    char preset_msg[64];
+    if (preset)
+        snprintf(preset_msg, sizeof(preset_msg), "Preset atual: <b>%s</b>", preset);
+    else
+        snprintf(preset_msg, sizeof(preset_msg), "Curva personalizada");
+    const char *cls_cont = g_curve.continuous ? "pill on" : "pill";
+    const char *cls_degr = g_curve.continuous ? "pill" : "pill on";
+    const char *cls_t10 = g_curve.table28 ? "pill" : "pill on";
+    const char *cls_t28 = g_curve.table28 ? "pill on" : "pill";
+    const char *cls_sil = (preset && strcmp(preset, "Silencioso") == 0) ? "btn on" : "btn";
+    const char *cls_pad = (preset && strcmp(preset, "Padrao") == 0) ? "btn on" : "btn";
+    const char *cls_fri = (preset && strcmp(preset, "Frio") == 0) ? "btn on" : "btn";
+
     /* Medidor circular: raio 70 -> circunferencia ~440. */
     int t = g_last_temp_c;
     if (t < 0) t = 0;
@@ -1157,9 +1203,11 @@ static size_t web_page(char *buf, size_t bufsz, int saved)
         ".band span{width:32px;text-align:center;font-weight:bold;color:#ff6a00;flex:none}"
         "input[type=range]{-webkit-appearance:none;appearance:none;flex:1;height:6px;background:#2a2a2e;border-radius:3px;outline:none}"
         "input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:18px;height:18px;border-radius:50%%;background:#ff6a00;border:2px solid #fff;cursor:pointer}"
-        ".pill{display:inline-block;background:#222226;border:1px solid #333;padding:6px 12px;border-radius:16px;margin:2px;font-size:13px;color:#ddd;cursor:pointer}"
-        "input[type=radio]{width:16px;height:16px;vertical-align:middle}"
-        ".btn{display:inline-block;background:#222226;color:#eee;border:1px solid #444;border-radius:8px;padding:9px 14px;font-size:14px;margin:4px 4px 0 0;cursor:pointer}"
+        ".pill{display:inline-block;background:#222226;border:1px solid #333;padding:10px 16px;border-radius:16px;margin:2px;font-size:13px;color:#ddd;cursor:pointer}"
+        "input[type=radio]{width:20px;height:20px;vertical-align:middle}"
+        ".btn{display:inline-block;background:#222226;color:#eee;border:1px solid #444;border-radius:8px;padding:12px 18px;font-size:14px;margin:4px 4px 0 0;cursor:pointer}"
+        ".pill.on{background:#ff6a00;border-color:#ff6a00;color:#fff}"
+        ".btn.on{background:#ff6a00;border-color:#ff6a00;color:#fff}"
         ".save{display:block;width:100%%;background:#ff6a00;color:#fff;border:0;border-radius:8px;padding:13px;font-size:17px;font-weight:bold;margin-top:12px;cursor:pointer}"
         ".ok{color:#4ade80;font-weight:bold}"
         "small{color:#888}a{color:#ff8c42}"
@@ -1200,35 +1248,36 @@ static size_t web_page(char *buf, size_t bufsz, int saved)
         "<div class=\"band\"><label>Minimo</label><input type=\"range\" name=\"min\" min=\"50\" max=\"80\" value=\"%d\" oninput=\"document.getElementById('vmin').textContent=this.value\"><span id=\"vmin\">%d</span></div>\n"
         "</div>\n"
         "<div class=\"card\"><h2>Modo e tabela</h2>\n"
-        "<label class=\"pill\" for=\"modo_cont\"><input type=\"radio\" id=\"modo_cont\" name=\"modo\" value=\"continuo\"%s> Continua</label>\n"
-        "<label class=\"pill\" for=\"modo_degr\"><input type=\"radio\" id=\"modo_degr\" name=\"modo\" value=\"degraus\"%s> Degraus</label><br>\n"
-        "<label class=\"pill\" for=\"tab_10\"><input type=\"radio\" id=\"tab_10\" name=\"tabela\" value=\"10\"%s> 10B (provada)</label>\n"
-        "<label class=\"pill\" for=\"tab_28\"><input type=\"radio\" id=\"tab_28\" name=\"tabela\" value=\"28\"%s> 28B (experimental)</label>\n"
+        "<label class=\"%s\" for=\"modo_cont\"><input type=\"radio\" id=\"modo_cont\" name=\"modo\" value=\"continuo\"%s> Continua</label>\n"
+        "<label class=\"%s\" for=\"modo_degr\"><input type=\"radio\" id=\"modo_degr\" name=\"modo\" value=\"degraus\"%s> Degraus</label><br>\n"
+        "<label class=\"%s\" for=\"tab_10\"><input type=\"radio\" id=\"tab_10\" name=\"tabela\" value=\"10\"%s> 10B (provada)</label>\n"
+        "<label class=\"%s\" for=\"tab_28\"><input type=\"radio\" id=\"tab_28\" name=\"tabela\" value=\"28\"%s> 28B (experimental)</label>\n"
         "</div>\n"
         "<button class=\"save\" type=\"submit\">Salvar curva</button>\n"
         "</form>\n"
         "<div class=\"card\"><h2>Presets</h2>\n"
+        "<p>%s</p>\n"
         "<form style=\"display:inline\" method=\"post\" action=\"/save\">"
         "<input type=\"hidden\" name=\"d0\" value=\"0\"><input type=\"hidden\" name=\"d1\" value=\"2\">"
         "<input type=\"hidden\" name=\"d2\" value=\"4\"><input type=\"hidden\" name=\"d3\" value=\"6\">"
         "<input type=\"hidden\" name=\"d4\" value=\"8\"><input type=\"hidden\" name=\"d5\" value=\"10\">"
         "<input type=\"hidden\" name=\"min\" value=\"50\">"
         "<input type=\"hidden\" name=\"modo\" value=\"%s\"><input type=\"hidden\" name=\"tabela\" value=\"%d\">"
-        "<button class=\"btn\" type=\"submit\">Silencioso</button></form>\n"
+        "<button class=\"%s\" type=\"submit\">Silencioso</button></form>\n"
         "<form style=\"display:inline\" method=\"post\" action=\"/save\">"
         "<input type=\"hidden\" name=\"d0\" value=\"0\"><input type=\"hidden\" name=\"d1\" value=\"4\">"
         "<input type=\"hidden\" name=\"d2\" value=\"9\"><input type=\"hidden\" name=\"d3\" value=\"14\">"
         "<input type=\"hidden\" name=\"d4\" value=\"19\"><input type=\"hidden\" name=\"d5\" value=\"24\">"
         "<input type=\"hidden\" name=\"min\" value=\"50\">"
         "<input type=\"hidden\" name=\"modo\" value=\"%s\"><input type=\"hidden\" name=\"tabela\" value=\"%d\">"
-        "<button class=\"btn\" type=\"submit\">Padrao</button></form>\n"
+        "<button class=\"%s\" type=\"submit\">Padrao</button></form>\n"
         "<form style=\"display:inline\" method=\"post\" action=\"/save\">"
         "<input type=\"hidden\" name=\"d0\" value=\"0\"><input type=\"hidden\" name=\"d1\" value=\"6\">"
         "<input type=\"hidden\" name=\"d2\" value=\"12\"><input type=\"hidden\" name=\"d3\" value=\"18\">"
         "<input type=\"hidden\" name=\"d4\" value=\"24\"><input type=\"hidden\" name=\"d5\" value=\"30\">"
         "<input type=\"hidden\" name=\"min\" value=\"50\">"
         "<input type=\"hidden\" name=\"modo\" value=\"%s\"><input type=\"hidden\" name=\"tabela\" value=\"%d\">"
-        "<button class=\"btn\" type=\"submit\">Frio</button></form>\n"
+        "<button class=\"%s\" type=\"submit\">Frio</button></form>\n"
         "</div>\n"
         "<p><a href=\"/\">Atualizar</a> &middot; <a href=\"https://github.com/ItsNotNILO/FanCurve\">FanCurve no GitHub</a></p>\n"
         "<p><small>Interface local (rede domestica, sem senha). Valores limitados: delta 0-40, minimo 50-80 &deg;C. A curva vale em ate 5 s; trocar a tabela exige reiniciar o payload.</small></p>\n"
@@ -1241,8 +1290,9 @@ static size_t web_page(char *buf, size_t bufsz, int saved)
         g_curve.delta_70_75, g_curve.delta_70_75,
         g_curve.delta_above75, g_curve.delta_above75,
         g_curve.min_threshold, g_curve.min_threshold,
-        chk_cont, chk_degr, chk_t10, chk_t28,
-        modo_str, tab_val, modo_str, tab_val, modo_str, tab_val);
+        cls_cont, chk_cont, cls_degr, chk_degr, cls_t10, chk_t10, cls_t28, chk_t28,
+        preset_msg,
+        modo_str, tab_val, cls_sil, modo_str, tab_val, cls_pad, modo_str, tab_val, cls_fri);
 }
 
 /* Envia tudo (repete send ate completar ou falhar). */

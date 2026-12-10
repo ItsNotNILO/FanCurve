@@ -20,7 +20,41 @@ normalmente.
 > **Degraus** (o navegador do PS4 não clicava nele na primeira build);
 > validada em laboratório — 97 testes de lógica — e no console a página
 > abriu, o layout foi aprovado e o Degraus passou a funcionar. Falta só
-> confirmar o teste de salvar a curva pela página.)
+> confirmar o teste de salvar a curva pela página. A 1.05 marca o preset
+> atual na página (fica laranja o botão do preset ativo), deixa a opção
+> selecionada (modo/tabela) laranja e aumenta os botões e os rádios, pra
+> o clique não falhar no navegador do PS4; validada em laboratório —
+> 116 testes de lógica — e o teste no console está pendente. A 1.06
+> corrige um travamento: o log era escrito pelo loop da fan e pela
+> thread web ao mesmo tempo, sem trava, e isso corrompia o arquivo e
+> derrubava o processo; agora o log tem mutex. Validada em laboratório
+> — 119 testes de lógica, incluindo 200 escritas concorrentes no log
+> sem nenhuma linha corrompida — e o teste no console está pendente.)
+
+## Novidades da 1.06
+
+- **Correção de travamento (importante):** o log (`fancurve.log`) era
+  escrito pelo loop da fan e pela thread da interface web ao mesmo
+  tempo, sem trava. Dois `fprintf` no mesmo arquivo ao mesmo tempo
+  corrompem o buffer e derrubam o processo — e a rotação do log
+  (quando passa de 100 KB) fechava o arquivo enquanto a outra thread
+  escrevia. Isso travava e reiniciava o PS4 de vez em quando, mainly
+  ao salvar a curva pela página. Agora o log tem um mutex
+  (`pthread_mutex`): só uma thread escreve por vez. Testado com 200
+  escritas concorrentes no laboratório, sem nenhuma linha corrompida.
+
+## Novidades da 1.05
+
+- **Preset atual marcado:** a página agora mostra **“Preset atual:
+  Silencioso / Padrão / Frio”** e deixa o botão do preset ativo em
+  laranja. Se a curva não bate com nenhum preset, mostra **“Curva
+  personalizada”**. Dá pra ver o que foi salvo sem adivinhar.
+- **Opção selecionada bem visível:** o modo (Contínuo/Degraus) e a
+  tabela (10B/28B) selecionados ficam com a pílula laranja. Antes só
+  a bolinha do rádio marcava, e no navegador do PS4 era difícil ver.
+- **Cliques mais confiáveis:** rádios maiores (20 px), pílulas e
+  botões com mais área de clique. O navegador do PS4 às vezes não
+  registrava o clique nas bolinhas pequenas.
 
 ## Novidades da 1.04
 
@@ -50,13 +84,16 @@ normalmente.
 
 ## Interface web (ajustar a curva pelo navegador)
 
-![Interface web da FanCurve 1.04 — estilo MSI Afterburner](docs/fancurve-web-1.04.png)
+![Interface web da FanCurve 1.05 — estilo MSI Afterburner](docs/fancurve-web-1.05.png)
 
 A página mostra a temperatura atual no medidor circular, o threshold,
 o T0 de fábrica, o modo e a via; o gráfico desenha a curva com a
 posição da temperatura atual (linha verde); os sliders ajustam os 6
 deltas e o mínimo; os botões **Silencioso / Padrão / Frio** aplicam o
-preset de uma vez; **Salvar curva** grava o `curve.ini` e a nova curva
+preset de uma vez e o preset ativo fica marcado em laranja (linha
+**“Preset atual: …”**; se não bater com nenhum preset, mostra “Curva
+personalizada”); a opção selecionada de modo e tabela também fica
+laranja; **Salvar curva** grava o `curve.ini` e a nova curva
 vale em até 5 s, sem reiniciar. Trocar a tabela (10B/28B) exige
 reiniciar o payload.
 
@@ -169,13 +206,13 @@ interna do PS4**, na pasta `/data/payloads/`. Colocar o `.elf` numa
 pasta `payloads` no pendrive **não funciona** — é preciso copiar o
 arquivo para dentro do console primeiro.
 
-1. Baixe o `FanCurve-Payload-1.04.elf` (abaixo, em
+1. Baixe o `FanCurve-Payload-1.06.elf` (abaixo, em
    [Releases](https://github.com/ItsNotNILO/FanCurve/releases)
    ou neste repositório) e copie para o pendrive.
 2. Plugue o pendrive no PS4, com o GoldHEN ativo.
 3. Abra o **PS4-Xplorer**.
 4. Aperte o direcional para a **esquerda** para abrir o pendrive
-   (`/mnt/usb0`) e ache o `FanCurve-Payload-1.04.elf`.
+   (`/mnt/usb0`) e ache o `FanCurve-Payload-1.06.elf`.
 5. Aperte **Triângulo** (menu) e escolha **Copiar**.
 6. Navegue até `/data`. Se não existir uma pasta chamada `payloads`
    dentro de `/data`, crie uma (**Triângulo → Criar pasta →
@@ -188,7 +225,7 @@ arquivo para dentro do console primeiro.
 
 1. Com o GoldHEN ativo, abra o menu do GoldHEN.
 2. **Utilities → PayLoader → LaunchPad**.
-3. Selecione o `FanCurve-Payload-1.04.elf` e aperte **X**.
+3. Selecione o `FanCurve-Payload-1.06.elf` e aperte **X**.
 4. Vai aparecer a notificação **"FanCurve ativo - T0 __ °C"**.
    Pronto — a curva já está funcionando.
 
@@ -207,7 +244,7 @@ Se preferir, envie o `.elf` para o BinLoader do GoldHEN (porta
 de payload (NetCat GUI, PS4 Payload Sender, etc.):
 
 ```sh
-orbis-deploy -h <IP-DO-PS4> -p 9021 FanCurve-Payload-1.04.elf
+orbis-deploy -h <IP-DO-PS4> -p 9021 FanCurve-Payload-1.06.elf
 ```
 
 ## Ajustando a curva
@@ -343,9 +380,12 @@ cd FanCurve && make
 ```
 
 Compila com o `orbis-clang` do SDK (clang 18 + lld). O binário é um
-ELF 64-bit PIE x86-64. O `FanCurve-Payload-1.04.elf` que acompanha o
-repositório é o binário da 1.04 (md5
-`78a066e5376909967731edc71adb29b7`). A 1.03, cuja interface web foi
+ELF 64-bit PIE x86-64. O `FanCurve-Payload-1.06.elf` que acompanha o
+repositório é o binário da 1.06 (md5
+`20cb376c17900ed9db9013148c13d949`). A 1.05, com o preset atual marcado
+e os cliques maiores, tem md5 `791cf017ee8eb9ff4069b49cbb4d9496`; a 1.04,
+cuja interface web e o botão Degraus foram confirmados no console, tem md5
+`78a066e5376909967731edc71adb29b7`; a 1.03, cuja interface web foi
 confirmada no console, tem md5 `6d71d6bb7c3e474b8d3dfbd18f507d14`; a 1.02, testada no console real, tem
 md5 `ac3757207385639943c86f874793501b`; a 1.01, `23cfca29ee7989c064891c4fa019a405`;
 a 1.00, `710ce745d35d14e26be4f852814d18bc`.
@@ -353,12 +393,13 @@ a 1.00, `710ce745d35d14e26be4f852814d18bc`.
 ## Arquivos do projeto
 
 ```
-FanCurve-Payload-1.04.elf   payload pronto para carregar (1.04; pagina web e botao Degraus confirmados no console; falta confirmar o salvar pela pagina)
+FanCurve-Payload-1.06.elf   payload pronto para carregar (1.06; teste no console pendente)
 main.c                      o payload (C, ps4-payload-dev/sdk)
 Makefile                    build com o SDK
 curve.ini                   curva padrao
 presets/                    curvas prontas (silencioso/padrao/frio)
 docs/fancurve-web-1.04.png  imagem do layout da interface web 1.04
+docs/fancurve-web-1.05.png  imagem do layout da interface web 1.05
 README.md                   este arquivo
 LICENSE                     licenca MIT
 ```

@@ -1,0 +1,281 @@
+# FanCurve — curva de temperatura → ventoinha (PS4 desbloqueado)
+
+Payload para PS4 com GoldHEN que ajusta o **threshold (limite de
+temperatura) da ventoinha conforme a temperatura da CPU** — quanto mais
+quente, mais cedo a fan trabalha. Roda em segundo plano, sem tela e sem
+precisar de rede.
+
+> **Testado em console real:** PS4 Fat CUH-1001A (modelo de lançamento),
+> firmware **12.52**, GoldHEN. Em God of War (2018) a temperatura ficou
+> em **63–65 °C** durante o jogo e o console ficou silencioso ao fechar
+> o jogo.
+
+## Como funciona
+
+A cada 5 segundos o payload lê a temperatura da CPU e aplica um
+threshold por faixa. O ponto de partida **T0 é lido do seu console** na
+carga — nunca assume o valor do Pro (79 °C) nem de outro modelo.
+
+| Temp. CPU | Threshold aplicado |
+|---|---|
+| < 55 °C | T0 (fábrica, silencioso) |
+| 55–60 °C | T0 − 4 |
+| 60–65 °C | T0 − 9 |
+| 65–70 °C | T0 − 14 |
+| 70–75 °C | T0 − 19 |
+| > 75 °C | T0 − 24 |
+
+- **Mínimo absoluto: 50 °C.** O threshold nunca vai abaixo disso.
+- O payload só escreve quando o threshold precisa mudar; reaplica a
+  cada 60 s por segurança (caso outro app resete o valor).
+- A fan sobe **gradualmente (~1 minuto)**, não de uma vez — é o
+  controlador do firmware, não um defeito.
+- A curva é relida do `curve.ini` a cada ciclo: edite e salve sem
+  reiniciar o payload.
+
+Exemplo (se o T0 do seu console for 79 °C): a 62 °C o threshold vai
+para 70 °C; a 77 °C vai para 55 °C.
+
+## Por que um payload e não um `.pkg`
+
+Porque o `.pkg` não abre: o iniciador do sistema rejeita pacotes
+feitos com o toolchain aberto (erros de SKU / "dados corrompidos").
+O payload pula o problema inteiro — não há pacote, SFO, licença nem
+cheque de SKU: o GoldHEN carrega o ELF direto na memória. O preço é
+que o payload precisa ser carregado de novo a cada desbloqueio (veja
+o AutoRun abaixo, que resolve isso).
+
+## Requisitos
+
+- PS4 desbloqueado com **GoldHEN 2.4b18.10 ou mais novo** (o
+  PayLoader/LaunchPad só existe a partir dessa versão).
+- Firmware **12.52** (testado); deve funcionar em outros firmwares
+  com GoldHEN, mas não foi testado neles.
+- **PS4-Xplorer** instalado (para copiar o arquivo para dentro do
+  PS4) — baixe em <https://pkg-zone.com/details/LAPY20009>
+  (versão 2.06 ou mais nova, compatível com 12.52).
+- Um pendrive formatado em **exFAT**.
+
+## Instalação (via USB, sem rede)
+
+O LaunchPad do GoldHEN só lista payloads que já estão na **memória
+interna do PS4**, na pasta `/data/payloads/`. Colocar o `.elf` numa
+pasta `payloads` no pendrive **não funciona** — é preciso copiar o
+arquivo para dentro do console primeiro.
+
+1. Baixe o `FanCurve-Payload-1.00.elf` (abaixo, em
+   [Releases](https://github.com/ItsNotNILO/FanCurve/releases)
+   ou neste repositório) e copie para o pendrive.
+2. Plugue o pendrive no PS4, com o GoldHEN ativo.
+3. Abra o **PS4-Xplorer**.
+4. Aperte o direcional para a **esquerda** para abrir o pendrive
+   (`/mnt/usb0`) e ache o `FanCurve-Payload-1.00.elf`.
+5. Aperte **Triângulo** (menu) e escolha **Copiar**.
+6. Navegue até `/data`. Se não existir uma pasta chamada `payloads`
+   dentro de `/data`, crie uma (**Triângulo → Criar pasta →
+   `payloads`**).
+7. Entre em `/data/payloads/` e aperte **Triângulo → Colar**.
+8. Confirme que o arquivo está lá dentro. (Depois disso o pendrive
+   pode sair — o arquivo já está no PS4.)
+
+## Como rodar
+
+1. Com o GoldHEN ativo, abra o menu do GoldHEN.
+2. **Utilities → PayLoader → LaunchPad**.
+3. Selecione o `FanCurve-Payload-1.00.elf` e aperte **X**.
+4. Vai aparecer a notificação **"FanCurve ativo - T0 __ °C"**.
+   Pronto — a curva já está funcionando.
+
+### Automático a cada desbloqueio (AutoRun)
+
+No LaunchPad, com o FanCurve selecionado, aperte **Quadrado** para
+colocar no AutoRun. A partir daí o GoldHEN inicia o FanCurve sozinho
+toda vez que você fizer o desbloqueio, sem precisar abrir o
+LaunchPad. Para tirar do automático, volte lá e aperte Quadrado de
+novo.
+
+### Também dá para carregar pela rede
+
+Se preferir, envie o `.elf` para o BinLoader do GoldHEN (porta
+**9021**) com o `orbis-deploy` (vem com o SDK) ou qualquer enviador
+de payload (NetCat GUI, PS4 Payload Sender, etc.):
+
+```sh
+orbis-deploy -h <IP-DO-PS4> -p 9021 FanCurve-Payload-1.00.elf
+```
+
+## Ajustando a curva
+
+A curva fica em `/data/fancurve/curve.ini` (criado automaticamente na
+primeira carga, com a curva padrão). Edite os números e salve — o
+payload lê o arquivo de novo a cada ciclo, **sem precisar reiniciar**.
+
+```
+delta_below_55=0
+delta_55_60=4
+delta_60_65=9
+delta_65_70=14
+delta_70_75=19
+delta_above_75=24
+min_threshold=50
+```
+
+`delta` = quantos graus **abaixo** do threshold de fábrica (T0) aplicar
+naquela faixa. Números maiores = cooler trabalha mais cedo (mais frio,
+mais barulho). Números menores = mais silencioso (mais quente).
+Deltas negativos viram 0; `min_threshold` abaixo de 50 vira 50.
+
+### Curvas prontas (pasta `presets/`)
+
+| Arquivo | Deltas | Perfil |
+|---|---|---|
+| `curva-silencioso.ini` | 0, 2, 4, 6, 8, 10 | Cooler mais calmo, temperatura um pouco maior |
+| `curva-padrao.ini` | 0, 4, 9, 14, 19, 24 | Equilibrada (a que vem no payload) |
+| `curva-frio.ini` | 0, 6, 12, 18, 24, 30 | Cooler trabalha mais, temperatura mais baixa |
+
+Para usar uma delas: copie o arquivo para `/data/fancurve/curve.ini`
+(substituindo o atual) pelo PS4-Xplorer. Vale na hora.
+
+## Arquivos no PS4 (`/data/fancurve/`)
+
+- **`curve.ini`** — a curva (veja acima).
+- **`fancurve.log`** — registro com hora (UTC) de tudo: T0 capturado,
+  perfil ICC antes/depois de cada aplicação, cada mudança de
+  threshold, erros e restauração.
+- **`stock.txt`** — o threshold de fábrica capturado na carga.
+- **`fancurve.pid`** — o PID do processo (para encerrar por sinal).
+- **`stop`** — não existe por padrão; **crie esse arquivo vazio para
+  parar** o payload (veja abaixo).
+
+## Como parar (e restaurar o padrão de fábrica)
+
+1. **Arquivo `stop` (recomendado):** crie um arquivo vazio chamado
+   `stop` dentro de `/data/fancurve/` (pelo PS4-Xplorer). Em até 5 s
+   o payload restaura o threshold de fábrica, apaga o arquivo `stop`
+   e sai.
+2. **Matar o processo:** leia o PID em `/data/fancurve/fancurve.pid`
+   e mate o processo (SIGTERM/SIGINT/SIGHUP). O payload restaura o
+   threshold antes de sair.
+3. **Reiniciar o PS4:** para o payload (ele não fica instalado). O
+   threshold volta ao padrão de fábrica quando o console esfria
+   abaixo de 55 °C (o payload escreve o T0 de volta ao esfriar) —
+   se quiser garantir na hora, desligue a fonte da tomada, que
+   reseta o valor guardado no SYSCON.
+
+## O que observar no teste
+
+1. Carregue o payload e espere a notificação "FanCurve ativo".
+2. Abra `/data/fancurve/fancurve.log` e confira o **T0 capturado** e
+   o perfil ICC (10 bytes em hexadecimal).
+3. Jogue algo pesado por ~10 minutos e veja se a fan responde mais
+   cedo que o normal. A cada mudança de faixa, o log registra
+   `temp __ C faixa ___ -> threshold __ C` com os bytes ICC
+   antes/depois.
+4. Para parar, crie o arquivo `stop` e confira no log a linha
+   `threshold restaurado: T0=__ C`.
+
+## Solução de problemas
+
+- **Nada aparece no LaunchPad:** o arquivo precisa estar em
+  `/data/payloads/` na memória interna (não no pendrive, não numa
+  subpasta). Confira também se o GoldHEN é 2.4b18.10 ou mais novo.
+- **Nenhuma notificação e nada no log:** o GoldHEN precisa estar
+  ativo antes de carregar o payload. Confira o IP do PS4 (se for
+  pela rede) e se o BinLoader (porta 9021) está habilitado.
+- **Log diz que não abriu `/dev/icc_fan`:** o payload não está
+  rodando com privilégio suficiente — recarregue com o GoldHEN
+  ativo.
+- **Log diz que não leu o threshold (T0):** o ICC não respondeu; o
+  payload sai sem tocar na fan. Tente recarregar.
+- **Threshold não muda:** veja `fancurve.log` — ele diz se a
+  leitura de temperatura falhou (o payload segura o último
+  threshold e tenta de novo a cada 5 s).
+- **Fan ficou alta depois de parar:** crie o arquivo `stop` (ele
+  restaura) ou desligue a fonte da tomada (reseta o padrão).
+
+## Limites honestos (leia antes de reclamar que "não funciona")
+
+- **Sem % direto de duty.** O opcode de duty manual é **recusado
+  pelo SYSCON em hardware retail**; a curva mexe no threshold e o
+  firmware decide a velocidade da fan.
+- **Sem leitura de RPM ao vivo.** Não existe RPM exposto.
+- **Só o perfil legado de 10 bytes.** O caminho da tabela de 28
+  bytes não é usado aqui: ele nunca foi testado em hardware. É uma
+  opção futura, não desta versão.
+- **Sem tela e sem controle.** Não há interface: o acompanhamento é
+  pelo log e pelas notificações.
+- **Fat CUH-1001A (modelo de lançamento):** é um console de 12+
+  anos. Se ele já faz muito barulho ou passa de 85 °C jogando, o
+  problema quase sempre é pasta térmica ressecada e poeira — nenhuma
+  curva resolve isso; repaste + limpeza resolvem. 70–85 °C em jogo é
+  considerado normal nesse modelo; 90 °C é hora de repaste.
+
+## Como funciona (resumo técnico)
+
+- `/dev/icc_fan`, ioctl `0xC01C8F07` (set) / `0xC01C8F08` (get),
+  perfil de 10 bytes: lê o perfil atual, troca só o **byte 5**
+  (graus inteiros do setpoint da zona 0), escreve e confirma por
+  releitura. A verificação por releitura dispensa checar a palavra
+  de status: se o SYSCON recusasse a escrita, a releitura não
+  bateria.
+- **Temperatura:** `sceKernelGetCpuTemperature` (primária);
+  op 8 do `/dev/icc_fan` (u16 @16) como reserva.
+- **Loop:** ciclo de 5 s (fatiado em 500 ms para o arquivo `stop`
+  responder rápido), escreve só quando o alvo muda, reaplica a
+  cada 60 s.
+- **Sem jailbreak no código:** payloads carregados pelo GoldHEN já
+  rodam com acesso de root.
+
+## Como compilar
+
+```sh
+git clone https://github.com/ps4-payload-dev/sdk.git
+cd sdk && make && make install   # instala em /opt/ps4-payload-sdk
+export PS4_PAYLOAD_SDK=/opt/ps4-payload-sdk
+git clone https://github.com/ItsNotNILO/FanCurve.git
+cd FanCurve && make
+```
+
+Compila com o `orbis-clang` do SDK (clang 18 + lld). O binário é um
+ELF 64-bit PIE x86-64. O `FanCurve-Payload-1.00.elf` que acompanha o
+repositório é o binário testado no console real (md5
+`710ce745d35d14e26be4f852814d18bc`).
+
+## Arquivos do projeto
+
+```
+FanCurve-Payload-1.00.elf   payload pronto para carregar (testado)
+main.c                      o payload (C, ps4-payload-dev/sdk)
+Makefile                    build com o SDK
+curve.ini                   curva padrao
+presets/                    curvas prontas (silencioso/padrao/frio)
+README.md                   este arquivo
+LICENSE                     licenca MIT
+```
+
+## Créditos
+
+O código deste payload foi escrito do zero; ele segue a **abordagem**
+dos projetos abaixo (o mecanismo — ioctl, byte 5 — é um fato técnico,
+não código copiado):
+
+- **grimstatic, "Fan control v1.1"** (payload-fan-control-ps4) —
+  modelo de estrutura: perfil de 10 bytes, read-modify-write só do
+  byte 5 + verificação por releitura, log com bytes ICC, testado no
+  PS4 Pro FW 12.52.
+- **Scene-Collective, ps4-fan-threshold** — mesmo mecanismo, perfil
+  de 10 bytes, byte 5.
+- **RetroGamer74, PS4_Fan_Booster** — mesmo mecanismo.
+- **Zer0xFF**, gist "PS4.fan_icc" — pesquisa original do ICC e da
+  fan: threshold byte 5, 79 °C no Pro, reset ao desligar a fonte,
+  perigo do threshold 0.
+- **ps4-payload-dev/sdk** (GPLv3) — SDK usado para compilar o
+  payload.
+- **saudid0s/WebRTE** — tabela de 28 bytes e opcodes do ICC
+  (referência para a opção futura; não usada nesta versão).
+
+## Aviso
+
+Homebrew para console desbloqueado. Use por sua conta e risco. Não é
+afiliado à Sony nem ao GoldHEN. Não me responsabilizo por danos ao
+console — faça backup dos seus saves e use com bom senso.

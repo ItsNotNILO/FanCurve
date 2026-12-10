@@ -1,11 +1,11 @@
 /*
- * FanCurve Payload 1.02 - curva de temperatura -> ventoinha (PS4 desbloqueado).
+ * FanCurve Payload 1.03 - curva de temperatura -> ventoinha (PS4 desbloqueado).
  *
- * Novidades da 1.02: rotacao do log (recomeça ao passar de 100 KB),
- * arquivo status.txt com temp/faixa/threshold a cada ciclo, curva
- * continua (rampa suave em vez de degraus, com modo=continuo/degraus
- * no curve.ini) e caminho da tabela de 28 bytes (opt-in, tabela=28,
- * com fallback para o legado 10B). A curva padrao e a mesma da 1.00.
+ * Novidades da 1.03: interface web - o payload serve uma pagina no
+ * navegador (PC/celular) para ajustar a curva ao vivo, sem USB nem
+ * Xplorer. O servidor escuta na porta 8080 (tenta 8081/8082 se ocupada)
+ * e grava o curve.ini; o loop aplica a nova curva em ate 5 s.
+ * A curva padrao e a mesma da 1.02.
  *
  * Payload ELF carregado pelo GoldHEN (elfldr / loader de payload na porta
  * 9021). Ele roda em segundo plano: le a temperatura da CPU a cada 5 s e
@@ -51,6 +51,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -59,7 +61,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -70,7 +74,22 @@ extern int32_t sceKernelGetCpuTemperature(uint64_t *res);
 extern int sceKernelSendNotificationRequest(int, void *, size_t, int);
 extern int sceKernelUsleep(unsigned int microseconds);
 
-#define PAYLOAD_VERSION "1.02"
+/* Exports de libSceNet.sprx / libSceNetCtl.sprx (mesmo padrao de
+ * resolucao por NID; assinaturas do OpenOrbis / ps4-payload-dev/sdk).
+ * Usados pela interface web (1.03). */
+extern int sceNetSocket(const char *name, int domain, int type, int protocol);
+extern int sceNetBind(int s, const struct sockaddr *addr, unsigned int addrlen);
+extern int sceNetListen(int s, int backlog);
+extern int sceNetAccept(int s, struct sockaddr *addr, unsigned int *addrlen);
+extern int sceNetRecv(int s, void *buf, size_t len, int flags);
+extern int sceNetSend(int s, const void *buf, size_t len, int flags);
+extern int sceNetSocketClose(int s);
+extern int sceNetSetsockopt(int s, int level, int optname, const void *optval, unsigned int optlen);
+extern uint16_t sceNetHtons(uint16_t hostshort);
+extern int sceNetInit(void);
+extern int sceNetCtlGetInfo(int code, void *info);
+
+#define PAYLOAD_VERSION "1.03"
 #define WORK_DIR "/data/fancurve"
 #define CONFIG_FILE WORK_DIR "/curve.ini"
 #define LOG_FILE WORK_DIR "/fancurve.log"
@@ -98,6 +117,11 @@ extern int sceKernelUsleep(unsigned int microseconds);
 #define HYST_DEG 2 /* histerese na troca de faixa: 2 C p/ subir ou descer */
 #define WARN_TEMP 75 /* avisa quando a CPU passa disto */
 #define WARN_CLEAR 72 /* libera o aviso quando cai abaixo disto */
+
+#define WEB_PORT_FIRST 8080 /* primeira porta tentada p/ a interface web */
+#define WEB_PORT_LAST 8082 /* ultima porta tentada */
+#define WEB_REQ_MAX 8192 /* tamanho maximo de uma requisicao HTTP */
+#define WEB_HTML_MAX 8192 /* tamanho maximo da pagina HTML */
 
 /* ------------------------------------------------------------------ */
 /* Curva padrao: deltas RELATIVOS ao T0 lido do console.              */
@@ -134,6 +158,11 @@ static int g_applied_deg = -1; /* ultimo threshold aplicado */
 static int g_temp_fail = 0;
 static int g_band = -1; /* faixa atual (com histerese); -1 = ainda nao definida */
 static int g_warned_hot = 0; /* 1 = aviso de temperatura alta ja enviado */
+static int g_last_temp_c = -1; /* ultima temperatura lida (p/ a pagina web) */
+static int g_web_port = -1; /* porta da interface web; -1 = desativada */
+static char g_web_ip[32] = ""; /* IP do PS4, se descoberto */
+static int g_web_listen_fd = -1; /* socket de escuta da interface web */
+static volatile int g_web_stop = 0; /* 1 = encerrar o servidor web */
 static volatile sig_atomic_t g_stop_requested = 0;
 
 /* ------------------------------------------------------------------ */
@@ -473,13 +502,11 @@ static int read_cpu_temp(int *temp_c)
 /* ------------------------------------------------------------------ */
 /* Curva (config)                                                     */
 /* ------------------------------------------------------------------ */
-static void curve_write_default(void)
+/* Escreve o curve.ini a partir de uma Curve (valores ja validados).
+ * Usado tanto pelo padrao (curve_write_default) quanto pela interface
+ * web (web_write_config). O parser (curve_load) le as mesmas chaves. */
+static void curve_fprint(FILE *f, const Curve *c)
 {
-    FILE *f = fopen(CONFIG_FILE, "w");
-    if (!f) {
-        log_write("ERRO", "nao consegui criar %s", CONFIG_FILE);
-        return;
-    }
     fprintf(f,
         "# FanCurve - curva temperatura -> threshold da ventoinha\n"
         "# delta = quantos graus ABAIXO do threshold de fabrica (T0) aplicar.\n"
@@ -491,15 +518,30 @@ static void curve_write_default(void)
         "# tabela=28: usa a tabela de 28 bytes (experimental, precisa\n"
         "#   reiniciar o payload p/ valer; volta p/ 10B sozinho se falhar).\n"
         "#   tabela=10: perfil legado de 10 bytes (provado). Padrao: 10.\n"
-        "modo=continuo\n"
-        "tabela=10\n"
-        "delta_below_55=0\n"
-        "delta_55_60=4\n"
-        "delta_60_65=9\n"
-        "delta_65_70=14\n"
-        "delta_70_75=19\n"
-        "delta_above_75=24\n"
-        "min_threshold=50\n");
+        "modo=%s\n"
+        "tabela=%d\n"
+        "delta_below_55=%d\n"
+        "delta_55_60=%d\n"
+        "delta_60_65=%d\n"
+        "delta_65_70=%d\n"
+        "delta_70_75=%d\n"
+        "delta_above_75=%d\n"
+        "min_threshold=%d\n",
+        c->continuous ? "continuo" : "degraus",
+        c->table28 ? 28 : 10,
+        c->delta_below55, c->delta_55_60, c->delta_60_65,
+        c->delta_65_70, c->delta_70_75, c->delta_above75,
+        c->min_threshold);
+}
+
+static void curve_write_default(void)
+{
+    FILE *f = fopen(CONFIG_FILE, "w");
+    if (!f) {
+        log_write("ERRO", "nao consegui criar %s", CONFIG_FILE);
+        return;
+    }
+    curve_fprint(f, &CURVE_DEFAULT);
     fclose(f);
     log_write("INFO", "curve.ini padrao criado em %s", CONFIG_FILE);
 }
@@ -921,6 +963,424 @@ static int capture_stock(void)
 }
 
 /* ------------------------------------------------------------------ */
+/* Interface web (1.03): servidor HTTP minimo para ajustar a curva    */
+/* pelo navegador (PC/celular) na rede local.                         */
+/*                                                                    */
+/* Thread separada: nao bloqueia o loop da fan. A pagina (GET /)      */
+/* mostra temperatura/threshold atuais e um formulario com os 6       */
+/* deltas, o minimo, o modo e a tabela. O POST /save grava o          */
+/* curve.ini (arquivo temporario + rename, atomico) e o loop aplica   */
+/* a nova curva em ate 5 s. Tudo e limitado (delta 0-40, min 50-80).  */
+/* Sem senha: rede domestica apenas, como o proprio GoldHEN.          */
+/* Se a rede/porta falhar, o servidor desliga sozinho e a fan         */
+/* continua funcionando normalmente.                                  */
+/* ------------------------------------------------------------------ */
+
+/* Valida uma string como IPv4 (a.b.c.d, cada 0-255). */
+static int valid_ipv4(const char *s)
+{
+    if (!s || !*s) return 0;
+    int parts = 0, cur = -1;
+    for (const char *p = s; ; p++) {
+        char c = *p;
+        if (c >= '0' && c <= '9') {
+            if (cur < 0) cur = 0;
+            cur = cur * 10 + (c - '0');
+            if (cur > 255) return 0;
+        } else if (c == '.' || c == '\0') {
+            if (cur < 0) return 0;
+            parts++;
+            cur = -1;
+            if (c == '\0') break;
+        } else {
+            return 0;
+        }
+    }
+    return parts == 4;
+}
+
+/* Descobre o IP do PS4 via sceNetCtlGetInfo (codigo 1 = IP). O
+ * resultado e validado como IPv4; qualquer coisa estranha e ignorada
+ * (o IP serve so p/ a notificacao; a pagina funciona sem ele). */
+static int web_get_ip(char *out, size_t outsz)
+{
+    char buf[256];
+    memset(buf, 0, sizeof(buf));
+    if (sceNetCtlGetInfo(1, buf) != 0)
+        return -1;
+    buf[sizeof(buf) - 1] = '\0';
+    if (!valid_ipv4(buf))
+        return -1;
+    snprintf(out, outsz, "%s", buf);
+    return 0;
+}
+
+/* Extrai um campo inteiro do corpo do formulario (chave=valor), com
+ * padrao e limites. */
+static int form_int(const char *body, const char *key, int def, int lo, int hi)
+{
+    size_t klen = strlen(key);
+    const char *p = body;
+    while (p) {
+        const char *hit = strstr(p, key);
+        if (!hit) break;
+        /* a chave precisa comecar no inicio ou apos '&', e ser seguida de '=' */
+        if ((hit == body || hit[-1] == '&') && hit[klen] == '=') {
+            int v = atoi(hit + klen + 1);
+            if (v < lo) v = lo;
+            if (v > hi) v = hi;
+            return v;
+        }
+        p = hit + klen;
+    }
+    return def;
+}
+
+/* Verdadeiro se o campo tem exatamente o valor dado. */
+static int form_is(const char *body, const char *key, const char *val)
+{
+    size_t klen = strlen(key);
+    const char *p = body;
+    while (p) {
+        const char *hit = strstr(p, key);
+        if (!hit) break;
+        if ((hit == body || hit[-1] == '&') && hit[klen] == '=') {
+            const char *v = hit + klen + 1;
+            size_t vlen = strlen(val);
+            return strncmp(v, val, vlen) == 0 &&
+                   (v[vlen] == '&' || v[vlen] == '\0');
+        }
+        p = hit + klen;
+    }
+    return 0;
+}
+
+/* Grava a curva em curve.ini via arquivo temporario + rename (atomico:
+ * o loop nunca le um arquivo pela metade). Retorna 0 ok. */
+static int web_write_config(const Curve *c)
+{
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", CONFIG_FILE);
+    FILE *f = fopen(tmp, "w");
+    if (!f) {
+        log_write("ERRO", "web: nao consegui criar %s", tmp);
+        return -1;
+    }
+    curve_fprint(f, c);
+    if (fclose(f) != 0) {
+        log_write("ERRO", "web: falha ao fechar %s", tmp);
+        remove(tmp);
+        return -1;
+    }
+    if (rename(tmp, CONFIG_FILE) != 0) {
+        log_write("ERRO", "web: falha ao renomear %s p/ %s", tmp, CONFIG_FILE);
+        remove(tmp);
+        return -1;
+    }
+    return 0;
+}
+
+/* Monta a pagina HTML com os valores atuais. saved=1 mostra o aviso
+ * de "curva salva". Retorna o tamanho escrito. */
+static size_t web_page(char *buf, size_t bufsz, int saved)
+{
+    char temp_str[32], target_str[32];
+    if (g_last_temp_c >= 0)
+        snprintf(temp_str, sizeof(temp_str), "%d &deg;C", g_last_temp_c);
+    else
+        snprintf(temp_str, sizeof(temp_str), "--");
+    int cur_target = -1;
+    if (g_t0_deg > 0 && g_last_temp_c >= 0) {
+        int band = -1, delta = 0;
+        cur_target = curve_target_for_temp(g_last_temp_c, &band, &delta);
+    }
+    if (cur_target >= 0)
+        snprintf(target_str, sizeof(target_str), "%d &deg;C", cur_target);
+    else
+        snprintf(target_str, sizeof(target_str), "--");
+    const char *saved_msg = saved ? "<p class=\"ok\">Curva salva e aplicada!</p>\n" : "";
+    const char *modo_disp = g_curve.continuous ? "continua" : "degraus";
+    const char *via_disp = g_use_table ? "tabela 28B" : "legado 10B";
+    const char *chk_cont = g_curve.continuous ? " checked" : "";
+    const char *chk_degr = g_curve.continuous ? "" : " checked";
+    const char *chk_t10 = g_curve.table28 ? "" : " checked";
+    const char *chk_t28 = g_curve.table28 ? " checked" : "";
+    const char *modo_str = g_curve.continuous ? "continuo" : "degraus";
+    int tab_val = g_curve.table28 ? 28 : 10;
+    return (size_t)snprintf(buf, bufsz,
+        "<!DOCTYPE html>\n"
+        "<html lang=\"pt-BR\">\n"
+        "<head><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+        "<title>FanCurve</title>"
+        "<style>body{font-family:sans-serif;max-width:620px;margin:24px auto;padding:0 16px;color:#222;background:#fff}"
+        "h1{margin-bottom:4px}h2{margin:20px 0 8px;font-size:18px}"
+        ".box{background:#f2f2f2;border-radius:8px;padding:12px 16px;margin:12px 0}"
+        ".ok{color:#0a7a0a;font-weight:bold}"
+        "label{display:block;margin:8px 0}"
+        "input[type=number]{width:64px;padding:4px}"
+        "button{padding:8px 16px;margin:6px 0;cursor:pointer}"
+        ".preset{display:inline-block;margin-right:8px}"
+        "small{color:#666}</style></head>\n"
+        "<body>\n"
+        "<h1>FanCurve</h1>\n"
+        "<p>Curva de temperatura -&gt; ventoinha do PS4</p>\n"
+        "<div class=\"box\">\n"
+        "Temperatura: <b>%s</b> &middot; Threshold: <b>%s</b> &middot; T0 (fabrica): <b>%d &deg;C</b><br>\n"
+        "Modo: <b>%s</b> &middot; Via: <b>%s</b>\n"
+        "</div>\n"
+        "%s"
+        "<form method=\"post\" action=\"/save\">\n"
+        "<h2>Curva (delta = quanto o threshold baixa em relacao ao T0)</h2>\n"
+        "<label>Abaixo de 55 &deg;C: <input type=\"number\" name=\"d0\" min=\"0\" max=\"40\" value=\"%d\"> &deg;C</label>\n"
+        "<label>55 a 60 &deg;C: <input type=\"number\" name=\"d1\" min=\"0\" max=\"40\" value=\"%d\"> &deg;C</label>\n"
+        "<label>60 a 65 &deg;C: <input type=\"number\" name=\"d2\" min=\"0\" max=\"40\" value=\"%d\"> &deg;C</label>\n"
+        "<label>65 a 70 &deg;C: <input type=\"number\" name=\"d3\" min=\"0\" max=\"40\" value=\"%d\"> &deg;C</label>\n"
+        "<label>70 a 75 &deg;C: <input type=\"number\" name=\"d4\" min=\"0\" max=\"40\" value=\"%d\"> &deg;C</label>\n"
+        "<label>Acima de 75 &deg;C: <input type=\"number\" name=\"d5\" min=\"0\" max=\"40\" value=\"%d\"> &deg;C</label>\n"
+        "<label>Threshold minimo: <input type=\"number\" name=\"min\" min=\"50\" max=\"80\" value=\"%d\"> &deg;C</label>\n"
+        "<label>Modo: <input type=\"radio\" name=\"modo\" value=\"continuo\"%s> Continua (rampa suave) "
+        "<input type=\"radio\" name=\"modo\" value=\"degraus\"%s> Degraus (faixas de 5 &deg;C)</label>\n"
+        "<label>Tabela: <input type=\"radio\" name=\"tabela\" value=\"10\"%s> 10B (provada) "
+        "<input type=\"radio\" name=\"tabela\" value=\"28\"%s> 28B (experimental, precisa reiniciar o payload)</label>\n"
+        "<button type=\"submit\">Salvar curva</button>\n"
+        "</form>\n"
+        "<h2>Presets</h2>\n"
+        "<form class=\"preset\" method=\"post\" action=\"/save\">"
+        "<input type=\"hidden\" name=\"d0\" value=\"0\"><input type=\"hidden\" name=\"d1\" value=\"2\">"
+        "<input type=\"hidden\" name=\"d2\" value=\"4\"><input type=\"hidden\" name=\"d3\" value=\"6\">"
+        "<input type=\"hidden\" name=\"d4\" value=\"8\"><input type=\"hidden\" name=\"d5\" value=\"10\">"
+        "<input type=\"hidden\" name=\"min\" value=\"50\">"
+        "<input type=\"hidden\" name=\"modo\" value=\"%s\"><input type=\"hidden\" name=\"tabela\" value=\"%d\">"
+        "<button type=\"submit\">Silencioso</button></form>\n"
+        "<form class=\"preset\" method=\"post\" action=\"/save\">"
+        "<input type=\"hidden\" name=\"d0\" value=\"0\"><input type=\"hidden\" name=\"d1\" value=\"4\">"
+        "<input type=\"hidden\" name=\"d2\" value=\"9\"><input type=\"hidden\" name=\"d3\" value=\"14\">"
+        "<input type=\"hidden\" name=\"d4\" value=\"19\"><input type=\"hidden\" name=\"d5\" value=\"24\">"
+        "<input type=\"hidden\" name=\"min\" value=\"50\">"
+        "<input type=\"hidden\" name=\"modo\" value=\"%s\"><input type=\"hidden\" name=\"tabela\" value=\"%d\">"
+        "<button type=\"submit\">Padrao</button></form>\n"
+        "<form class=\"preset\" method=\"post\" action=\"/save\">"
+        "<input type=\"hidden\" name=\"d0\" value=\"0\"><input type=\"hidden\" name=\"d1\" value=\"6\">"
+        "<input type=\"hidden\" name=\"d2\" value=\"12\"><input type=\"hidden\" name=\"d3\" value=\"18\">"
+        "<input type=\"hidden\" name=\"d4\" value=\"24\"><input type=\"hidden\" name=\"d5\" value=\"30\">"
+        "<input type=\"hidden\" name=\"min\" value=\"50\">"
+        "<input type=\"hidden\" name=\"modo\" value=\"%s\"><input type=\"hidden\" name=\"tabela\" value=\"%d\">"
+        "<button type=\"submit\">Frio</button></form>\n"
+        "<p><a href=\"/\">Atualizar</a> &middot; <a href=\"https://github.com/ItsNotNILO/FanCurve\">FanCurve no GitHub</a></p>\n"
+        "<p><small>Interface local (rede domestica, sem senha). Valores limitados: delta 0-40, minimo 50-80 &deg;C. A curva vale em ate 5 s; trocar a tabela exige reiniciar o payload.</small></p>\n"
+        "</body></html>\n",
+        temp_str, target_str, g_t0_deg, modo_disp, via_disp, saved_msg,
+        g_curve.delta_below55, g_curve.delta_55_60, g_curve.delta_60_65,
+        g_curve.delta_65_70, g_curve.delta_70_75, g_curve.delta_above75,
+        g_curve.min_threshold,
+        chk_cont, chk_degr, chk_t10, chk_t28,
+        modo_str, tab_val, modo_str, tab_val, modo_str, tab_val);
+}
+
+/* Envia tudo (repete send ate completar ou falhar). */
+static int web_send_all(int fd, const char *buf, size_t len)
+{
+    size_t sent = 0;
+    while (sent < len) {
+        int r = sceNetSend(fd, buf + sent, len - sent, 0);
+        if (r <= 0) return -1;
+        sent += (size_t)r;
+    }
+    return 0;
+}
+
+static int web_send_str(int fd, const char *s)
+{
+    return web_send_all(fd, s, strlen(s));
+}
+
+/* Procura Content-Length nos headers (duas casings comuns). */
+static int web_content_length(const char *headers)
+{
+    const char *keys[2] = {"Content-Length:", "content-length:"};
+    for (int k = 0; k < 2; k++) {
+        const char *hit = strstr(headers, keys[k]);
+        if (hit)
+            return atoi(hit + strlen(keys[k]));
+    }
+    return 0;
+}
+
+/* Le uma requisicao HTTP (headers + corpo, se POST). Retorna 0 ok. */
+static int web_read_request(int fd, char *buf, size_t bufsz, size_t *out_len)
+{
+    size_t n = 0;
+    buf[0] = '\0';
+    while (n < bufsz - 1) {
+        char *hdr_end = strstr(buf, "\r\n\r\n");
+        if (hdr_end) {
+            size_t hdr_len = (size_t)(hdr_end + 4 - buf);
+            int clen = web_content_length(buf);
+            if (clen < 0) clen = 0;
+            while (n < hdr_len + (size_t)clen && n < bufsz - 1) {
+                int r = sceNetRecv(fd, buf + n, bufsz - 1 - n, 0);
+                if (r <= 0) break;
+                n += (size_t)r;
+                buf[n] = '\0';
+            }
+            *out_len = n;
+            return 0;
+        }
+        int r = sceNetRecv(fd, buf + n, bufsz - 1 - n, 0);
+        if (r <= 0) {
+            *out_len = n;
+            return (n > 0) ? 0 : -1;
+        }
+        n += (size_t)r;
+        buf[n] = '\0';
+    }
+    *out_len = n;
+    return 0;
+}
+
+/* Atende um cliente (uma requisicao, depois fecha). */
+static void web_handle_client(int fd)
+{
+    char req[WEB_REQ_MAX];
+    size_t req_len = 0;
+    if (web_read_request(fd, req, sizeof(req), &req_len) != 0 || req_len == 0)
+        return;
+
+    char method[8] = "", path[128] = "";
+    sscanf(req, "%7s %127s", method, path);
+
+    char *body = strstr(req, "\r\n\r\n");
+    if (body) body += 4;
+    else body = req + req_len;
+
+    if (strcmp(method, "GET") == 0 &&
+        (strcmp(path, "/") == 0 || strcmp(path, "/?ok=1") == 0)) {
+        int saved = (strstr(path, "ok=1") != NULL);
+        char html[WEB_HTML_MAX];
+        size_t hlen = web_page(html, sizeof(html), saved);
+        char hdr[256];
+        int h = snprintf(hdr, sizeof(hdr),
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+            "Content-Length: %zu\r\nConnection: close\r\n\r\n", hlen);
+        if (h > 0) web_send_all(fd, hdr, (size_t)h);
+        web_send_all(fd, html, hlen);
+        return;
+    }
+
+    if (strcmp(method, "POST") == 0 && strcmp(path, "/save") == 0) {
+        Curve nc = g_curve;
+        nc.delta_below55 = form_int(body, "d0", nc.delta_below55, 0, FAN_MAX_DELTA);
+        nc.delta_55_60 = form_int(body, "d1", nc.delta_55_60, 0, FAN_MAX_DELTA);
+        nc.delta_60_65 = form_int(body, "d2", nc.delta_60_65, 0, FAN_MAX_DELTA);
+        nc.delta_65_70 = form_int(body, "d3", nc.delta_65_70, 0, FAN_MAX_DELTA);
+        nc.delta_70_75 = form_int(body, "d4", nc.delta_70_75, 0, FAN_MAX_DELTA);
+        nc.delta_above75 = form_int(body, "d5", nc.delta_above75, 0, FAN_MAX_DELTA);
+        nc.min_threshold = form_int(body, "min", nc.min_threshold, FAN_MIN_THRESHOLD, 80);
+        if (form_is(body, "modo", "degraus")) nc.continuous = 0;
+        else if (form_is(body, "modo", "continuo")) nc.continuous = 1;
+        nc.table28 = (form_int(body, "tabela", nc.table28 ? 28 : 10, 10, 28) == 28);
+        if (web_write_config(&nc) == 0) {
+            log_write("INFO", "web: curva salva (deltas %d/%d/%d/%d/%d/%d min=%d modo=%s tabela=%s)",
+                      nc.delta_below55, nc.delta_55_60, nc.delta_60_65,
+                      nc.delta_65_70, nc.delta_70_75, nc.delta_above75,
+                      nc.min_threshold, nc.continuous ? "continuo" : "degraus",
+                      nc.table28 ? "28B" : "10B");
+            web_send_str(fd, "HTTP/1.1 303 See Other\r\nLocation: /?ok=1\r\n"
+                              "Content-Length: 0\r\nConnection: close\r\n\r\n");
+        } else {
+            web_send_str(fd, "HTTP/1.1 500 Internal Server Error\r\n"
+                              "Content-Type: text/plain\r\nContent-Length: 11\r\n"
+                              "Connection: close\r\n\r\nsave failed");
+        }
+        return;
+    }
+
+    web_send_str(fd, "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\n"
+                      "Content-Length: 9\r\nConnection: close\r\n\r\nNot found");
+}
+
+/* Thread do servidor web: aceita uma conexao por vez e atende. */
+static void *web_server_thread(void *arg)
+{
+    (void)arg;
+    while (!g_web_stop) {
+        struct sockaddr_in client;
+        unsigned int clen = sizeof(client);
+        int cfd = sceNetAccept(g_web_listen_fd, (struct sockaddr *)&client, &clen);
+        if (cfd < 0) {
+            if (g_web_stop) break;
+            sceKernelUsleep(100000); /* evita giro rapido em erro repetido */
+            continue;
+        }
+        struct timeval tv;
+        tv.tv_sec = 5;
+        tv.tv_usec = 0;
+        sceNetSetsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        web_handle_client(cfd);
+        sceNetSocketClose(cfd);
+    }
+    return NULL;
+}
+
+/* Sobe o servidor web (thread). Falha silenciosa (log + aviso): a fan
+ * continua funcionando mesmo sem a interface. */
+static void web_start(void)
+{
+    sceNetInit();
+
+    int sfd = sceNetSocket("FanCurveWeb", AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (sfd < 0) {
+        log_write("AVISO", "web: sceNetSocket falhou; interface web desativada");
+        return;
+    }
+    int opt = 1;
+    sceNetSetsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    int bound_port = -1;
+    for (int port = WEB_PORT_FIRST; port <= WEB_PORT_LAST; port++) {
+        addr.sin_port = sceNetHtons((uint16_t)port);
+        if (sceNetBind(sfd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+            bound_port = port;
+            break;
+        }
+    }
+    if (bound_port < 0 || sceNetListen(sfd, 4) != 0) {
+        log_write("AVISO", "web: nao consegui escutar (portas %d-%d); interface web desativada",
+                  WEB_PORT_FIRST, WEB_PORT_LAST);
+        sceNetSocketClose(sfd);
+        return;
+    }
+
+    g_web_listen_fd = sfd;
+    g_web_port = bound_port;
+    if (web_get_ip(g_web_ip, sizeof(g_web_ip)) != 0)
+        g_web_ip[0] = '\0';
+
+    pthread_t th;
+    if (pthread_create(&th, NULL, web_server_thread, NULL) != 0) {
+        log_write("AVISO", "web: pthread_create falhou; interface web desativada");
+        sceNetSocketClose(sfd);
+        g_web_listen_fd = -1;
+        g_web_port = -1;
+        return;
+    }
+    pthread_detach(th);
+
+    if (g_web_ip[0]) {
+        log_write("INFO", "web: interface em http://%s:%d/", g_web_ip, g_web_port);
+        notify("FanCurve web: http://%s:%d/", g_web_ip, g_web_port);
+    } else {
+        log_write("INFO", "web: interface na porta %d (veja o IP em Configuracoes > Rede)", g_web_port);
+        notify("FanCurve web na porta %d.", g_web_port);
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* Payload principal                                                  */
 /* ------------------------------------------------------------------ */
 int main(void)
@@ -998,9 +1458,12 @@ int main(void)
     }
     if (have_temp)
         status_write(temp_c, band, target);
+    if (have_temp)
+        g_last_temp_c = temp_c;
     notify("FanCurve ativo - T0 %d C.", g_t0_deg);
     log_write("INFO", "loop ativo: ciclo %d s, reaplicacao %d s, pare com %s",
               LOOP_SEC, REAPPLY_SEC, STOP_FILE);
+    web_start(); /* interface web (nao bloqueia; falha silenciosa) */
 
     time_t last_apply = time(NULL);
     time_t last_tick = 0;
@@ -1035,6 +1498,7 @@ int main(void)
             continue;
         }
         g_temp_fail = 0;
+        g_last_temp_c = temp_c;
 
         check_hot_warning(temp_c);
 
@@ -1071,6 +1535,9 @@ stop:
     stop_by_file = (access(STOP_FILE, F_OK) == 0);
     log_write("INFO", "parada pedida (%s); restaurando o threshold de fabrica",
               stop_by_file ? "arquivo stop" : "sinal");
+    g_web_stop = 1; /* encerra o servidor web (o accept sai sozinho) */
+    if (g_web_listen_fd >= 0)
+        sceNetSocketClose(g_web_listen_fd);
     if (restore_stock() == 0) {
         notify("FanCurve: threshold restaurado p/ %d C.", g_t0_deg);
     } else {

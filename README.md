@@ -2,8 +2,10 @@
 
 Payload para PS4 com GoldHEN que ajusta o **threshold (limite de
 temperatura) da ventoinha conforme a temperatura da CPU** — quanto mais
-quente, mais cedo a fan trabalha. Roda em segundo plano, sem tela e sem
-precisar de rede.
+quente, mais cedo a fan trabalha. Roda em segundo plano, sem tela. A
+partir da 1.03, tem uma interface web opcional (navegador na rede
+local) para ajustar a curva; sem rede, a fan continua funcionando
+normalmente.
 
 > **Testado em console real:** PS4 Fat CUH-1001A (modelo de lançamento),
 > firmware **12.52**, GoldHEN. Em God of War (2018) a temperatura ficou
@@ -11,7 +13,39 @@ precisar de rede.
 > o jogo. (Teste da 1.00; a 1.01 foi testada em Spider-Man, GoW 2018 e
 > Ghost of Tsushima: 60 °C, 60 °C e 65 °C. A 1.02, com a curva contínua,
 > deixou o Ghost of Tsushima em **62 °C** — mais fria e silenciosa que
-> os 65 °C da 1.01.)
+> os 65 °C da 1.01. A 1.03 trouxe a interface web; a página abriu no
+> navegador do PS4 (`http://127.0.0.1:8080/`), confirmada no console.
+> Validada em laboratório — 97 testes de lógica, incluindo o servidor
+> web de verdade. O teste de salvar/aplicar a curva pela página ainda
+> está pendente.)
+
+## Novidades da 1.03
+
+- **Interface web:** o payload serve uma página no navegador (PC ou
+  celular) para ajustar a curva ao vivo, sem USB nem Xplorer. Ao
+  carregar, ele mostra uma notificação com o endereço (ex.:
+  `http://192.168.1.50:8080/`). A página mostra a temperatura e o
+  threshold atuais, os 6 deltas, o mínimo, o modo e a tabela, com
+  botões de preset (Silencioso / Padrão / Frio). Salvar grava o
+  `curve.ini` e a nova curva vale em até 5 s. Sem senha (rede
+  doméstica apenas); os valores são limitados (delta 0–40, mínimo
+  50–80 °C). Se a rede ou a porta falhar, a interface desliga sozinha
+  e a fan continua funcionando normalmente.
+- A curva padrão é a mesma da 1.02.
+
+## Interface web (ajustar a curva pelo navegador)
+
+1. Carregue a 1.03 pelo LaunchPad (AutoRun com Quadrado, como antes).
+2. Na tela do PS4 aparece a notificação **“FanCurve web:
+   http://IP:8080/”**. Se não aparecer o IP, veja em
+   Configurações → Rede → Ver status da conexão.
+3. No navegador do PC ou do celular (na mesma rede Wi-Fi), abra
+   esse endereço.
+4. Ajuste os deltas, o mínimo, o modo e a tabela, e aperte
+   **Salvar curva**. A nova curva vale em até 5 s, sem reiniciar.
+   Trocar a tabela (10B/28B) exige reiniciar o payload.
+5. Os botões **Silencioso / Padrão / Frio** aplicam o preset de uma
+   vez.
 
 ## Novidades da 1.02
 
@@ -107,13 +141,13 @@ interna do PS4**, na pasta `/data/payloads/`. Colocar o `.elf` numa
 pasta `payloads` no pendrive **não funciona** — é preciso copiar o
 arquivo para dentro do console primeiro.
 
-1. Baixe o `FanCurve-Payload-1.02.elf` (abaixo, em
+1. Baixe o `FanCurve-Payload-1.03.elf` (abaixo, em
    [Releases](https://github.com/ItsNotNILO/FanCurve/releases)
    ou neste repositório) e copie para o pendrive.
 2. Plugue o pendrive no PS4, com o GoldHEN ativo.
 3. Abra o **PS4-Xplorer**.
 4. Aperte o direcional para a **esquerda** para abrir o pendrive
-   (`/mnt/usb0`) e ache o `FanCurve-Payload-1.02.elf`.
+   (`/mnt/usb0`) e ache o `FanCurve-Payload-1.03.elf`.
 5. Aperte **Triângulo** (menu) e escolha **Copiar**.
 6. Navegue até `/data`. Se não existir uma pasta chamada `payloads`
    dentro de `/data`, crie uma (**Triângulo → Criar pasta →
@@ -126,7 +160,7 @@ arquivo para dentro do console primeiro.
 
 1. Com o GoldHEN ativo, abra o menu do GoldHEN.
 2. **Utilities → PayLoader → LaunchPad**.
-3. Selecione o `FanCurve-Payload-1.02.elf` e aperte **X**.
+3. Selecione o `FanCurve-Payload-1.03.elf` e aperte **X**.
 4. Vai aparecer a notificação **"FanCurve ativo - T0 __ °C"**.
    Pronto — a curva já está funcionando.
 
@@ -145,7 +179,7 @@ Se preferir, envie o `.elf` para o BinLoader do GoldHEN (porta
 de payload (NetCat GUI, PS4 Payload Sender, etc.):
 
 ```sh
-orbis-deploy -h <IP-DO-PS4> -p 9021 FanCurve-Payload-1.02.elf
+orbis-deploy -h <IP-DO-PS4> -p 9021 FanCurve-Payload-1.03.elf
 ```
 
 ## Ajustando a curva
@@ -281,15 +315,16 @@ cd FanCurve && make
 ```
 
 Compila com o `orbis-clang` do SDK (clang 18 + lld). O binário é um
-ELF 64-bit PIE x86-64. O `FanCurve-Payload-1.02.elf` que acompanha o
-repositório é o binário da 1.02 (md5
-`ac3757207385639943c86f874793501b`). A 1.01, testada no console real, tem
-md5 `23cfca29ee7989c064891c4fa019a405`; a 1.00, `710ce745d35d14e26be4f852814d18bc`.
+ELF 64-bit PIE x86-64. O `FanCurve-Payload-1.03.elf` que acompanha o
+repositório é o binário da 1.03 (md5
+`6d71d6bb7c3e474b8d3dfbd18f507d14`). A 1.02, testada no console real, tem
+md5 `ac3757207385639943c86f874793501b`; a 1.01, `23cfca29ee7989c064891c4fa019a405`;
+a 1.00, `710ce745d35d14e26be4f852814d18bc`.
 
 ## Arquivos do projeto
 
 ```
-FanCurve-Payload-1.02.elf   payload pronto para carregar (testado)
+FanCurve-Payload-1.03.elf   payload pronto para carregar (1.03; pagina web confirmada no console)
 main.c                      o payload (C, ps4-payload-dev/sdk)
 Makefile                    build com o SDK
 curve.ini                   curva padrao

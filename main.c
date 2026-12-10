@@ -1,5 +1,11 @@
 /*
- * FanCurve Payload 1.00 - curva de temperatura -> ventoinha (PS4 desbloqueado).
+ * FanCurve Payload 1.02 - curva de temperatura -> ventoinha (PS4 desbloqueado).
+ *
+ * Novidades da 1.02: rotacao do log (recomeça ao passar de 100 KB),
+ * arquivo status.txt com temp/faixa/threshold a cada ciclo, curva
+ * continua (rampa suave em vez de degraus, com modo=continuo/degraus
+ * no curve.ini) e caminho da tabela de 28 bytes (opt-in, tabela=28,
+ * com fallback para o legado 10B). A curva padrao e a mesma da 1.00.
  *
  * Payload ELF carregado pelo GoldHEN (elfldr / loader de payload na porta
  * 9021). Ele roda em segundo plano: le a temperatura da CPU a cada 5 s e
@@ -64,10 +70,12 @@ extern int32_t sceKernelGetCpuTemperature(uint64_t *res);
 extern int sceKernelSendNotificationRequest(int, void *, size_t, int);
 extern int sceKernelUsleep(unsigned int microseconds);
 
-#define PAYLOAD_VERSION "1.00"
+#define PAYLOAD_VERSION "1.02"
 #define WORK_DIR "/data/fancurve"
 #define CONFIG_FILE WORK_DIR "/curve.ini"
 #define LOG_FILE WORK_DIR "/fancurve.log"
+#define LOG_MAX_BYTES (100 * 1024) /* rotacao: o log recomeça ao passar de 100 KB */
+#define STATUS_FILE WORK_DIR "/status.txt"
 #define STOCK_FILE WORK_DIR "/stock.txt"
 #define PID_FILE WORK_DIR "/fancurve.pid"
 #define STOP_FILE WORK_DIR "/stop"
@@ -78,13 +86,18 @@ extern int sceKernelUsleep(unsigned int microseconds);
 #define ICC_GET_TEMP 0xC0148F09UL /* op 8: temp medida (u16 @16) */
 
 #define PROFILE_BYTES 10
-#define TEMP_BYTE 5 /* graus inteiros do setpoint da zona 0 */
+#define TABLE_BYTES 28
+#define TEMP_BYTE 5 /* graus inteiros do setpoint da zona 0 (byte alto do d0 8.8) */
+#define TABLE_D0_OFF 4 /* offset do setpoint d0 (u32 LE, 8.8) na tabela 28B */
 
 #define FAN_MIN_THRESHOLD 50 /* NUNCA abaixo disto (Zer0xFF) */
 #define FAN_MAX_DELTA 40
 #define LOOP_SEC 5
 #define REAPPLY_SEC 60
 #define TEMP_FAIL_MAX 3
+#define HYST_DEG 2 /* histerese na troca de faixa: 2 C p/ subir ou descer */
+#define WARN_TEMP 75 /* avisa quando a CPU passa disto */
+#define WARN_CLEAR 72 /* libera o aviso quando cai abaixo disto */
 
 /* ------------------------------------------------------------------ */
 /* Curva padrao: deltas RELATIVOS ao T0 lido do console.              */
@@ -99,9 +112,11 @@ typedef struct {
     int delta_70_75;
     int delta_above75; /* > 75 C */
     int min_threshold; /* piso, nunca < 50 */
+    int continuous; /* 1 = curva continua (rampa), 0 = degraus por faixa */
+    int table28; /* 1 = tabela 28B (opt-in), 0 = legado 10B */
 } Curve;
 
-static const Curve CURVE_DEFAULT = {0, 4, 9, 14, 19, 24, 50};
+static const Curve CURVE_DEFAULT = {0, 4, 9, 14, 19, 24, 50, 1, 0};
 
 /* ------------------------------------------------------------------ */
 /* Estado global                                                      */
@@ -112,8 +127,13 @@ static Curve g_curve;
 static Curve g_curve_logged; /* ultima curva registrada no log */
 static int g_t0_deg = -1; /* threshold de fabrica lido do console */
 static uint8_t g_stock_profile10[PROFILE_BYTES]; /* perfil exato, como capturado */
+static uint8_t g_stock_table28[TABLE_BYTES]; /* tabela 28B exata, como capturada */
+static int g_have_table = 0; /* conseguimos ler a tabela 28B na captura */
+static int g_use_table = 0; /* via ativa: 1 = tabela 28B, 0 = legado 10B */
 static int g_applied_deg = -1; /* ultimo threshold aplicado */
 static int g_temp_fail = 0;
+static int g_band = -1; /* faixa atual (com histerese); -1 = ainda nao definida */
+static int g_warned_hot = 0; /* 1 = aviso de temperatura alta ja enviado */
 static volatile sig_atomic_t g_stop_requested = 0;
 
 /* ------------------------------------------------------------------ */
@@ -138,6 +158,18 @@ static void log_write(const char *level, const char *fmt, ...)
     else
         fprintf(g_log, "[sem hora] [%-5s] %s\n", level, msg);
     fflush(g_log);
+
+    /* Rotacao: se o log passou do limite, fecha e recomeça do zero. */
+    long pos = ftell(g_log);
+    if (pos > LOG_MAX_BYTES) {
+        fclose(g_log);
+        g_log = fopen(LOG_FILE, "w");
+        if (g_log) {
+            fprintf(g_log, "[log rotacionado: passou de %d KB]\n",
+                    LOG_MAX_BYTES / 1024);
+            fflush(g_log);
+        }
+    }
 }
 
 static void log_hex(const char *level, const char *what, const uint8_t *b, size_t n)
@@ -235,6 +267,95 @@ static int fan_set_profile10(const uint8_t in10[PROFILE_BYTES])
     return 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* Tabela de 28 bytes (via opcional, tabela=28)                       */
+/* Mesmos ioctls do perfil legado; a diferenca e o tamanho do buffer */
+/* e o layout. Buffer (WebRTE server.c): bytes 0-1 = u16 status       */
+/* (0 = aceito pelo SYSCON), byte 2 = zona, byte 3 = reservado,       */
+/* offsets 4,8,12,16,20,24 = 6x u32 LE (d0 setpoint, d1/d2 ganhos,    */
+/* d3-d5 demais campos, em 8.8 ponto fixo). O d0 e u32 LE no offset   */
+/* 4: byte 4 = fracao, byte 5 = graus inteiros. O perfil de 10 bytes  */
+/* e os primeiros 10 bytes da mesma estrutura (byte 5 = graus do d0). */
+/* ------------------------------------------------------------------ */
+static uint32_t rd32le(const uint8_t *b)
+{
+    return (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
+           ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+}
+
+static void wr32le(uint8_t *b, uint32_t v)
+{
+    b[0] = (uint8_t)(v & 0xFF);
+    b[1] = (uint8_t)((v >> 8) & 0xFF);
+    b[2] = (uint8_t)((v >> 16) & 0xFF);
+    b[3] = (uint8_t)((v >> 24) & 0xFF);
+}
+
+/* Le a tabela de 28 bytes de uma zona. Retorna 0 ok, -1 erro. */
+static int fan_get_table(int zone, uint8_t out28[TABLE_BYTES])
+{
+    uint8_t buf[TABLE_BYTES];
+    memset(buf, 0, sizeof(buf));
+    buf[2] = (uint8_t)zone;
+    if (ioctl(g_icc_fd, ICC_GET, buf) != 0)
+        return -1;
+    if (*(uint16_t *)buf != 0) /* status SYSCON != 0 */
+        return -1;
+    memcpy(out28, buf, TABLE_BYTES);
+    return 0;
+}
+
+/* Escreve a tabela de 28 bytes de uma zona. Retorna 0 ok, -1 erro. */
+static int fan_set_table(int zone, const uint8_t in28[TABLE_BYTES])
+{
+    uint8_t buf[TABLE_BYTES];
+    memcpy(buf, in28, TABLE_BYTES);
+    buf[2] = (uint8_t)zone;
+    if (ioctl(g_icc_fd, ICC_SET, buf) != 0)
+        return -1;
+    if (*(uint16_t *)buf != 0)
+        return -1;
+    return 0;
+}
+
+/* Aplica o threshold alvo pela tabela 28B: le a tabela, troca SOMENTE
+ * o d0 (setpoint zona 0) preservando a fracao (byte baixo do 8.8),
+ * escreve e confirma por releitura. Retorna 0 ok, -1 erro. */
+static int apply_table(int target_deg)
+{
+    uint8_t cur[TABLE_BYTES];
+    if (fan_get_table(0, cur) != 0) {
+        log_write("ERRO", "tabela 28B: leitura falhou");
+        return -1;
+    }
+    log_hex("INFO", "tabela antes", cur, TABLE_BYTES);
+    uint32_t old_d0 = rd32le(cur + TABLE_D0_OFF);
+    uint32_t new_d0 = ((uint32_t)target_deg << 8) | (old_d0 & 0xFF);
+    if (new_d0 == 0) {
+        log_write("ERRO", "tabela 28B: d0 zerado, recusado por seguranca");
+        return -1;
+    }
+    uint8_t set[TABLE_BYTES];
+    memcpy(set, cur, TABLE_BYTES);
+    wr32le(set + TABLE_D0_OFF, new_d0);
+    if (fan_set_table(0, set) != 0) {
+        log_write("ERRO", "tabela 28B: escrita falhou (alvo %d C)", target_deg);
+        return -1;
+    }
+    uint8_t back[TABLE_BYTES];
+    if (fan_get_table(0, back) != 0) {
+        log_write("ERRO", "tabela 28B: releitura falhou");
+        return -1;
+    }
+    log_hex("INFO", "tabela depois", back, TABLE_BYTES);
+    if (rd32le(back + TABLE_D0_OFF) != new_d0) {
+        log_write("ERRO", "tabela 28B: verificacao falhou (lido 0x%08X, esperado 0x%08X)",
+                  rd32le(back + TABLE_D0_OFF), new_d0);
+        return -1;
+    }
+    return 0;
+}
+
 /* Aplica o threshold alvo: le o perfil atual, troca so o byte 5,
  * escreve e confirma por releitura. Retorna 0 ok, -1 erro. */
 static int apply_profile10(int target_deg)
@@ -266,9 +387,39 @@ static int apply_profile10(int target_deg)
     return 0;
 }
 
-/* Restaura o perfil exato capturado na inicializacao. Retorna 0 ok. */
+/* Aplica o threshold alvo pela via ativa. Se a tabela 28B falhar, volta
+ * para o legado 10B sozinho e nao tenta a tabela de novo. Retorna 0 ok. */
+static int apply_target(int target_deg)
+{
+    if (g_use_table) {
+        if (apply_table(target_deg) == 0)
+            return 0;
+        log_write("ERRO", "tabela 28B falhou; voltando p/ legado 10B");
+        g_use_table = 0;
+    }
+    return apply_profile10(target_deg);
+}
+
+/* Restaura o perfil/tabela exato capturado na inicializacao. Retorna 0 ok. */
 static int restore_stock(void)
 {
+    if (g_use_table && g_have_table) {
+        if (fan_set_table(0, g_stock_table28) != 0) {
+            log_write("ERRO", "restauracao (tabela): escrita falhou");
+            return -1;
+        }
+        uint8_t back[TABLE_BYTES];
+        if (fan_get_table(0, back) != 0) {
+            log_write("ERRO", "restauracao (tabela): releitura falhou");
+            return -1;
+        }
+        if (memcmp(back, g_stock_table28, TABLE_BYTES) != 0) {
+            log_write("ERRO", "restauracao (tabela): verificacao falhou");
+            return -1;
+        }
+        log_write("INFO", "tabela restaurada: T0=%d C", g_t0_deg);
+        return 0;
+    }
     if (fan_set_profile10(g_stock_profile10) != 0) {
         log_write("ERRO", "restauracao: escrita falhou");
         return -1;
@@ -335,6 +486,13 @@ static void curve_write_default(void)
         "# T0 e lido do console a cada carga; nunca assuma o valor de outro modelo.\n"
         "# Edite os deltas e salve: o payload rele a cada ciclo, sem reiniciar.\n"
         "# min_threshold nunca fica abaixo de 50.\n"
+        "# modo=continuo: rampa suave (interpola os deltas); modo=degraus:\n"
+        "#   faixas de 5 C com histerese de 2 C. Padrao: continuo.\n"
+        "# tabela=28: usa a tabela de 28 bytes (experimental, precisa\n"
+        "#   reiniciar o payload p/ valer; volta p/ 10B sozinho se falhar).\n"
+        "#   tabela=10: perfil legado de 10 bytes (provado). Padrao: 10.\n"
+        "modo=continuo\n"
+        "tabela=10\n"
         "delta_below_55=0\n"
         "delta_55_60=4\n"
         "delta_60_65=9\n"
@@ -376,6 +534,9 @@ static void curve_load(void)
             else if (curve_parse_int(line, "delta_70_75", &v)) g_curve.delta_70_75 = v;
             else if (curve_parse_int(line, "delta_above_75", &v)) g_curve.delta_above75 = v;
             else if (curve_parse_int(line, "min_threshold", &v)) g_curve.min_threshold = v;
+            else if (strncmp(line, "modo=continuo", 13) == 0) g_curve.continuous = 1;
+            else if (strncmp(line, "modo=degraus", 12) == 0) g_curve.continuous = 0;
+            else if (curve_parse_int(line, "tabela", &v)) g_curve.table28 = (v == 28);
         }
         fclose(f);
     }
@@ -392,7 +553,9 @@ static void curve_load(void)
     if (g_curve.min_threshold > 80) g_curve.min_threshold = 80;
 
     if (memcmp(&g_curve, &g_curve_logged, sizeof(g_curve)) != 0) {
-        log_write("INFO", "curva: deltas %d/%d/%d/%d/%d/%d min=%d",
+        log_write("INFO", "curva: modo=%s tabela=%s deltas %d/%d/%d/%d/%d/%d min=%d",
+                  g_curve.continuous ? "continuo" : "degraus",
+                  g_curve.table28 ? "28B" : "10B",
                   g_curve.delta_below55, g_curve.delta_55_60, g_curve.delta_60_65,
                   g_curve.delta_65_70, g_curve.delta_70_75, g_curve.delta_above75,
                   g_curve.min_threshold);
@@ -447,13 +610,227 @@ static int curve_delta(int band)
     }
 }
 
-/* Threshold alvo para a temperatura atual: T0 - delta, com piso. */
-static int curve_target(int temp_c)
+/* Fronteira inferior de cada faixa: faixa 1 -> 55, 2 -> 60, 3 -> 65,
+ * 4 -> 70, 5 -> 75. A faixa 0 (<55 C) nao tem fronteira inferior. */
+static int band_lower_bound(int band)
 {
-    int target = g_t0_deg - curve_delta(curve_band(temp_c));
+    if (band <= 0) return 0;
+    return 50 + band * 5;
+}
+
+/* Faixa com histerese: a faixa so muda quando a temperatura cruza a
+ * fronteira com a margem HYST_DEG, para o cooler nao ficar subindo e
+ * descendo quando a temperatura ronda a borda da faixa. Sobe e desce
+ * uma faixa por vez (o laco trata saltos de varias faixas de uma vez).
+ * Na primeira chamada, adota a faixa crua. */
+static int curve_band_hyst(int temp_c)
+{
+    int raw = curve_band(temp_c);
+    if (g_band < 0) {
+        g_band = raw;
+        return g_band;
+    }
+    while (raw > g_band && temp_c >= band_lower_bound(g_band + 1) + HYST_DEG)
+        g_band++;
+    while (raw < g_band && temp_c <= band_lower_bound(g_band) - HYST_DEG)
+        g_band--;
+    return g_band;
+}
+
+/* Curva continua: interpola o delta linearmente entre os nos
+ * (55, d0), (60, d1), (65, d2), (70, d3), (75, d4), (80, d5), onde
+ * d0..d5 sao os deltas do curve.ini. Abaixo de 55 C: d0. Acima de
+ * 80 C: d5. A cada 1 C o delta sobe ~1 (rampa suave, sem saltos). */
+static int curve_delta_continuous(int temp_c)
+{
+    static const int knots_temp[6] = {55, 60, 65, 70, 75, 80};
+    int deltas[6] = {g_curve.delta_below55, g_curve.delta_55_60,
+                     g_curve.delta_60_65, g_curve.delta_65_70,
+                     g_curve.delta_70_75, g_curve.delta_above75};
+    if (temp_c <= knots_temp[0]) return deltas[0];
+    if (temp_c >= knots_temp[5]) return deltas[5];
+    for (int i = 0; i < 5; i++) {
+        if (temp_c >= knots_temp[i] && temp_c < knots_temp[i + 1]) {
+            int t0 = knots_temp[i], t1 = knots_temp[i + 1];
+            int d0 = deltas[i], d1 = deltas[i + 1];
+            return d0 + (d1 - d0) * (temp_c - t0) / (t1 - t0);
+        }
+    }
+    return deltas[5];
+}
+
+/* Threshold alvo para a temperatura atual: T0 - delta, com piso.
+ * Em modo continuo, interpola o delta (sem faixa, sem histerese);
+ * em degraus, usa a faixa com histerese. *band_out recebe a faixa
+ * (-1 em continuo). Retorna tambem o delta usado, via *delta_out. */
+static int curve_target_for_temp(int temp_c, int *band_out, int *delta_out)
+{
+    int delta;
+    if (g_curve.continuous) {
+        delta = curve_delta_continuous(temp_c);
+        *band_out = -1;
+    } else {
+        int band = curve_band_hyst(temp_c);
+        delta = curve_delta(band);
+        *band_out = band;
+    }
+    if (delta_out)
+        *delta_out = delta;
+    int target = g_t0_deg - delta;
     if (target < g_curve.min_threshold) target = g_curve.min_threshold;
     if (target > g_t0_deg) target = g_t0_deg;
     return target;
+}
+
+/* Aviso de temperatura alta: notifica uma vez ao passar de WARN_TEMP e
+ * so libera para avisar de novo quando cair abaixo de WARN_CLEAR. */
+static void check_hot_warning(int temp_c)
+{
+    if (!g_warned_hot && temp_c >= WARN_TEMP) {
+        g_warned_hot = 1;
+        log_write("AVISO", "temperatura alta: %d C (aviso em %d C)", temp_c, WARN_TEMP);
+        notify("FanCurve: atencao, PS4 a %d C.", temp_c);
+    } else if (g_warned_hot && temp_c <= WARN_CLEAR) {
+        g_warned_hot = 0;
+        log_write("INFO", "temperatura voltou a %d C; aviso de calor liberado", temp_c);
+    }
+}
+
+/* Status atual em uma linha, para ver no Xplorer sem abrir o log.
+ * Reescrito a cada ciclo. band < 0 = curva continua (sem faixa). */
+static void status_write(int temp_c, int band, int target_deg)
+{
+    FILE *f = fopen(STATUS_FILE, "w");
+    if (!f)
+        return;
+    time_t now = time(NULL);
+    struct tm *t = gmtime(&now);
+    if (t)
+        fprintf(f, "%04d-%02d-%02d %02d:%02d:%02d UTC | ",
+                t->tm_year + 1900, t->tm_mon + 1, t->tm_mday,
+                t->tm_hour, t->tm_min, t->tm_sec);
+    if (band >= 0)
+        fprintf(f, "temp=%d C | faixa=%s (%s) | threshold=%d C | T0=%d C | aplicado=%d C | via=%s\n",
+                temp_c, band_name(band), band_range(band), target_deg, g_t0_deg,
+                g_applied_deg, g_use_table ? "tabela 28B" : "legado 10B");
+    else
+        fprintf(f, "temp=%d C | curva=continua | threshold=%d C | T0=%d C | aplicado=%d C | via=%s\n",
+                temp_c, target_deg, g_t0_deg,
+                g_applied_deg, g_use_table ? "tabela 28B" : "legado 10B");
+    fclose(f);
+}
+
+/* Salva o perfil de fabrica no stock.txt, com linhas legiveis por
+ * maquina (T0_FABRICA=, PERFIL10= e TABELA28= quando houver) para a
+ * proxima carga poder reusar o valor mesmo que o console tenha
+ * reiniciado quente. Usa os globais g_stock_table28/g_have_table
+ * para a linha da tabela (sempre setados antes, em capture_stock). */
+static void stock_save(const uint8_t p10[PROFILE_BYTES], int t0_deg)
+{
+    FILE *sf = fopen(STOCK_FILE, "w");
+    if (!sf) {
+        log_write("ERRO", "nao consegui escrever %s", STOCK_FILE);
+        return;
+    }
+    time_t now = time(NULL);
+    struct tm *t = gmtime(&now);
+    fprintf(sf, "FanCurve Payload %s - threshold de fabrica capturado na carga\n",
+            PAYLOAD_VERSION);
+    if (t)
+        fprintf(sf, "data (UTC): %04d-%02d-%02d %02d:%02d:%02d\n",
+                t->tm_year + 1900, t->tm_mon + 1, t->tm_mday,
+                t->tm_hour, t->tm_min, t->tm_sec);
+    fprintf(sf, "T0 (zona 0): %d C\n", t0_deg);
+    fprintf(sf, "T0_FABRICA=%d\n", t0_deg);
+    fprintf(sf, "PERFIL10=");
+    for (int i = 0; i < PROFILE_BYTES; i++)
+        fprintf(sf, "%02X ", p10[i]);
+    fprintf(sf, "\nperfil 10B: ");
+    for (int i = 0; i < PROFILE_BYTES; i++)
+        fprintf(sf, "%02X ", p10[i]);
+    if (g_have_table) {
+        fprintf(sf, "\nTABELA28=");
+        for (int i = 0; i < TABLE_BYTES; i++)
+            fprintf(sf, "%02X ", g_stock_table28[i]);
+    }
+    fprintf(sf, "\nPara voltar ao padrao de fabrica: crie o arquivo %s\n"
+                "ou mate o processo (PID em %s), ou desligue a fonte da tomada.\n",
+            STOP_FILE, PID_FILE);
+    fclose(sf);
+}
+
+/* Le o perfil de fabrica salvo no stock.txt (formato v1.01+).
+ * Retorna 0 ok (preenche out10 e *t0), -1 se nao houver ou invalido.
+ * A tabela 28B salva (TABELA28=) e opcional: se presente e valida,
+ * preenche out28 e *have_table28. O stock.txt da 1.00 nao tem as
+ * linhas T0_FABRICA=/PERFIL10= e e tratado como ausente (a captura
+ * usa o perfil atual e salva no formato novo). */
+static int stock_load_saved(uint8_t out10[PROFILE_BYTES], int *t0,
+                            uint8_t out28[TABLE_BYTES], int *have_table28)
+{
+    FILE *f = fopen(STOCK_FILE, "r");
+    if (!f)
+        return -1;
+    char line[256];
+    int have_t0 = 0, have_perfil = 0;
+    int saved_t0 = -1;
+    uint8_t saved10[PROFILE_BYTES];
+    uint8_t saved28[TABLE_BYTES];
+    int got28 = 0;
+    memset(saved10, 0, sizeof(saved10));
+    memset(saved28, 0, sizeof(saved28));
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "T0_FABRICA=", 11) == 0) {
+            saved_t0 = atoi(line + 11);
+            have_t0 = 1;
+        } else if (strncmp(line, "PERFIL10=", 9) == 0) {
+            char *p = line + 9;
+            int ok = 1;
+            for (int i = 0; i < PROFILE_BYTES; i++) {
+                char *end = NULL;
+                long v = strtol(p, &end, 16);
+                if (end == p || v < 0 || v > 255) {
+                    ok = 0;
+                    break;
+                }
+                saved10[i] = (uint8_t)v;
+                p = end;
+            }
+            if (ok)
+                have_perfil = 1;
+        } else if (strncmp(line, "TABELA28=", 9) == 0) {
+            char *p = line + 9;
+            int ok = 1;
+            for (int i = 0; i < TABLE_BYTES; i++) {
+                char *end = NULL;
+                long v = strtol(p, &end, 16);
+                if (end == p || v < 0 || v > 255) {
+                    ok = 0;
+                    break;
+                }
+                saved28[i] = (uint8_t)v;
+                p = end;
+            }
+            if (ok)
+                got28 = 1;
+        }
+    }
+    fclose(f);
+    if (!have_t0 || !have_perfil)
+        return -1;
+    if (saved_t0 < 40 || saved_t0 > 100)
+        return -1;
+    if (saved10[TEMP_BYTE] != (uint8_t)saved_t0)
+        return -1; /* inconsistente: byte 5 nao bate com o T0 salvo */
+    /* A tabela salva, se houver, precisa concordar com o T0 salvo. */
+    if (got28 && (int)(rd32le(saved28 + TABLE_D0_OFF) >> 8) != saved_t0)
+        got28 = 0;
+    memcpy(out10, saved10, PROFILE_BYTES);
+    if (got28)
+        memcpy(out28, saved28, TABLE_BYTES);
+    *t0 = saved_t0;
+    *have_table28 = got28;
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -461,20 +838,73 @@ static int curve_target(int temp_c)
 /* ------------------------------------------------------------------ */
 static int capture_stock(void)
 {
+    uint8_t t28[TABLE_BYTES];
     uint8_t p10[PROFILE_BYTES];
-    if (fan_get_profile10(p10) != 0) {
-        log_write("ERRO", "nao consegui ler o perfil atual do console");
-        return -1;
-    }
-    memcpy(g_stock_profile10, p10, PROFILE_BYTES);
-    log_hex("INFO", "perfil 10B capturado", p10, PROFILE_BYTES);
+    int live_t0 = -1;
 
-    g_t0_deg = p10[TEMP_BYTE];
-    if (g_t0_deg < 40 || g_t0_deg > 100) {
-        log_write("ERRO", "T0 lido (%d C) fora da faixa plausivel; saindo sem tocar na fan",
-                  g_t0_deg);
+    /* Tabela 28B primeiro: o T0 vem do d0 (parte inteira do 8.8). */
+    if (fan_get_table(0, t28) == 0) {
+        memcpy(g_stock_table28, t28, TABLE_BYTES);
+        g_have_table = 1;
+        live_t0 = (int)(rd32le(t28 + TABLE_D0_OFF) >> 8);
+        log_hex("INFO", "tabela zona 0 capturada", t28, TABLE_BYTES);
+        log_write("INFO", "zona 0: setpoint d0=0x%08X (%.1f C) d1=0x%08X d2=0x%08X",
+                  rd32le(t28 + TABLE_D0_OFF),
+                  rd32le(t28 + TABLE_D0_OFF) / 256.0,
+                  rd32le(t28 + 8), rd32le(t28 + 12));
+    } else {
+        log_write("AVISO", "tabela 28B: leitura zona 0 falhou");
+    }
+
+    if (fan_get_profile10(p10) == 0) {
+        memcpy(g_stock_profile10, p10, PROFILE_BYTES);
+        log_hex("INFO", "perfil 10B capturado", p10, PROFILE_BYTES);
+        if (live_t0 < 0) {
+            live_t0 = p10[TEMP_BYTE];
+            log_write("INFO", "T0 pelo perfil legado: %d C", live_t0);
+        }
+    } else {
+        log_write("AVISO", "perfil 10B: leitura falhou");
+    }
+
+    if (live_t0 < 0) {
+        log_write("ERRO", "nao consegui ler o threshold atual do console");
         return -1;
     }
+    if (live_t0 < 40 || live_t0 > 100) {
+        log_write("ERRO", "T0 lido (%d C) fora da faixa plausivel; saindo sem tocar na fan",
+                  live_t0);
+        return -1;
+    }
+
+    /* Se existe um T0 de fabrica salvo e ele e maior ou igual ao atual,
+     * usa o salvo: o atual pode estar baixado por uma execucao anterior
+     * que nao restaurou (reinicio com o console quente). Os deltas so
+     * abaixam o threshold, entao o de fabrica nunca e menor que o atual;
+     * se o salvo for menor que o atual, ele e suspeito e o atual vence. */
+    uint8_t saved10[PROFILE_BYTES];
+    uint8_t saved28[TABLE_BYTES];
+    int saved_t0 = -1, saved_have_table = 0;
+    if (stock_load_saved(saved10, &saved_t0, saved28, &saved_have_table) == 0) {
+        if (saved_t0 >= live_t0) {
+            memcpy(g_stock_profile10, saved10, PROFILE_BYTES);
+            if (saved_have_table) {
+                memcpy(g_stock_table28, saved28, TABLE_BYTES);
+                g_have_table = 1;
+            }
+            g_t0_deg = saved_t0;
+            log_write("INFO", "T0 de fabrica do stock.txt: %d C (atual lido: %d C)",
+                      saved_t0, live_t0);
+            g_use_table = (g_curve.table28 && g_have_table) ? 1 : 0;
+            log_write("INFO", "via ativa: %s", g_use_table ? "tabela 28B" : "legado 10B");
+            stock_save(g_stock_profile10, g_t0_deg);
+            return 0;
+        }
+        log_write("AVISO", "stock.txt salvo (%d C) abaixo do atual (%d C); usando o atual",
+                  saved_t0, live_t0);
+    }
+
+    g_t0_deg = live_t0;
     if (g_t0_deg < FAN_MIN_THRESHOLD) {
         log_write("AVISO", "T0 lido (%d C) abaixo do piso; usando piso %d C como base",
                   g_t0_deg, FAN_MIN_THRESHOLD);
@@ -482,25 +912,11 @@ static int capture_stock(void)
     }
     log_write("INFO", "T0=%d C (threshold de fabrica, zona 0)", g_t0_deg);
 
-    FILE *sf = fopen(STOCK_FILE, "w");
-    if (sf) {
-        time_t now = time(NULL);
-        struct tm *t = gmtime(&now);
-        fprintf(sf, "FanCurve Payload %s - threshold de fabrica capturado na carga\n",
-                PAYLOAD_VERSION);
-        if (t)
-            fprintf(sf, "data (UTC): %04d-%02d-%02d %02d:%02d:%02d\n",
-                    t->tm_year + 1900, t->tm_mon + 1, t->tm_mday,
-                    t->tm_hour, t->tm_min, t->tm_sec);
-        fprintf(sf, "T0 (zona 0): %d C\n", g_t0_deg);
-        fprintf(sf, "perfil 10B: ");
-        for (int i = 0; i < PROFILE_BYTES; i++)
-            fprintf(sf, "%02X ", p10[i]);
-        fprintf(sf, "\nPara voltar ao padrao de fabrica: crie o arquivo %s\n"
-                    "ou mate o processo (PID em %s), ou desligue a fonte da tomada.\n",
-                STOP_FILE, PID_FILE);
-        fclose(sf);
-    }
+    /* Via inicial: tabela 28B so se pedida no curve.ini e lida com
+     * sucesso; senao, o legado 10B (provado). */
+    g_use_table = (g_curve.table28 && g_have_table) ? 1 : 0;
+    log_write("INFO", "via ativa: %s", g_use_table ? "tabela 28B" : "legado 10B");
+    stock_save(g_stock_profile10, g_t0_deg);
     return 0;
 }
 
@@ -552,24 +968,36 @@ int main(void)
     if (!have_temp) {
         log_write("AVISO", "primeira leitura de temperatura falhou; mantendo T0");
     }
-    int band = have_temp ? curve_band(temp_c) : 0;
-    int target = have_temp ? curve_target(temp_c) : g_t0_deg;
+    int band = -1;
+    int delta = 0;
+    int target = have_temp ? curve_target_for_temp(temp_c, &band, &delta) : g_t0_deg;
     if (have_temp && target != g_t0_deg) {
-        if (apply_profile10(target) == 0) {
+        if (apply_target(target) == 0) {
             g_applied_deg = target;
-            log_write("INFO", "temp %d C faixa %s (%s) -> threshold %d C (T0 %d - %d)",
-                      temp_c, band_name(band), band_range(band), target,
-                      g_t0_deg, curve_delta(band));
+            if (band >= 0)
+                log_write("INFO", "temp %d C faixa %s (%s) -> threshold %d C (T0 %d - %d)",
+                          temp_c, band_name(band), band_range(band), target,
+                          g_t0_deg, delta);
+            else
+                log_write("INFO", "temp %d C continua -> threshold %d C (T0 %d - %d)",
+                          temp_c, target, g_t0_deg, delta);
         } else {
             log_write("ERRO", "falha ao aplicar threshold inicial %d C", target);
             g_applied_deg = g_t0_deg;
         }
     } else {
         g_applied_deg = g_t0_deg;
-        if (have_temp)
-            log_write("INFO", "temp %d C faixa %s (%s): threshold segue T0=%d C",
-                      temp_c, band_name(band), band_range(band), g_t0_deg);
+        if (have_temp) {
+            if (band >= 0)
+                log_write("INFO", "temp %d C faixa %s (%s): threshold segue T0=%d C",
+                          temp_c, band_name(band), band_range(band), g_t0_deg);
+            else
+                log_write("INFO", "temp %d C continua: threshold segue T0=%d C",
+                          temp_c, g_t0_deg);
+        }
     }
+    if (have_temp)
+        status_write(temp_c, band, target);
     notify("FanCurve ativo - T0 %d C.", g_t0_deg);
     log_write("INFO", "loop ativo: ciclo %d s, reaplicacao %d s, pare com %s",
               LOOP_SEC, REAPPLY_SEC, STOP_FILE);
@@ -608,17 +1036,24 @@ int main(void)
         }
         g_temp_fail = 0;
 
-        band = curve_band(temp_c);
-        target = curve_target(temp_c);
+        check_hot_warning(temp_c);
+
+        band = -1;
+        delta = 0;
+        target = curve_target_for_temp(temp_c, &band, &delta);
 
         int need_apply = (target != g_applied_deg) ||
                          (now - last_apply >= REAPPLY_SEC);
         if (need_apply) {
-            if (apply_profile10(target) == 0) {
+            if (apply_target(target) == 0) {
                 if (target != g_applied_deg) {
-                    log_write("INFO", "temp %d C faixa %s (%s) -> threshold %d C (T0 %d - %d)",
-                              temp_c, band_name(band), band_range(band), target,
-                              g_t0_deg, curve_delta(band));
+                    if (band >= 0)
+                        log_write("INFO", "temp %d C faixa %s (%s) -> threshold %d C (T0 %d - %d)",
+                                  temp_c, band_name(band), band_range(band), target,
+                                  g_t0_deg, delta);
+                    else
+                        log_write("INFO", "temp %d C continua -> threshold %d C (T0 %d - %d)",
+                                  temp_c, target, g_t0_deg, delta);
                 } else {
                     log_write("INFO", "reaplicacao de seguranca: threshold %d C", target);
                 }
@@ -629,6 +1064,7 @@ int main(void)
                           target, LOOP_SEC);
             }
         }
+        status_write(temp_c, band, target);
     }
 
 stop:

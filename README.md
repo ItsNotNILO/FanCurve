@@ -8,13 +8,55 @@ precisar de rede.
 > **Testado em console real:** PS4 Fat CUH-1001A (modelo de lançamento),
 > firmware **12.52**, GoldHEN. Em God of War (2018) a temperatura ficou
 > em **63–65 °C** durante o jogo e o console ficou silencioso ao fechar
-> o jogo.
+> o jogo. (Teste da 1.00; a 1.01 foi testada em Spider-Man, GoW 2018 e
+> Ghost of Tsushima: 60 °C, 60 °C e 65 °C. A 1.02, com a curva contínua,
+> deixou o Ghost of Tsushima em **62 °C** — mais fria e silenciosa que
+> os 65 °C da 1.01.)
+
+## Novidades da 1.02
+
+- **Curva contínua (padrão):** em vez de degraus de 5 °C, o delta sobe
+  ~1 °C por grau de temperatura (rampa suave, interpolando os deltas
+  do `curve.ini`). Para voltar aos degraus: `modo=degraus` no
+  `curve.ini` (muda sem reiniciar; nos degraus vale a histerese de
+  2 °C da 1.01).
+- **Tabela de 28 bytes (opt-in, experimental):** `tabela=28` no
+  `curve.ini` faz o payload usar a tabela completa de 28 bytes (o
+  setpoint d0 em 8.8 ponto fixo, preservando a fração) em vez do
+  perfil legado de 10 bytes. Se a tabela falhar, volta para o 10B
+  sozinho. Precisa reiniciar o payload para valer. Padrão: `tabela=10`
+  (o caminho provado). Nunca foi testado em hardware.
+- **Arquivo `status.txt`:** uma linha com temperatura, faixa/threshold,
+  T0 e via ativa, reescrita a cada ciclo — dá pra ver no Xplorer sem
+  abrir o log.
+- **Rotação do log:** o `fancurve.log` recomeça do zero ao passar de
+  100 KB.
+
+## Novidades da 1.01
+
+- **Histerese de 2 °C na troca de faixa:** o cooler só muda de faixa
+  quando a temperatura passa da fronteira com 2 °C de margem (sobe
+  aos 67 °C em vez de 65 °C, desce aos 63 °C). Acaba o vai-e-vem do
+  cooler quando a temperatura ronda a borda da faixa.
+- **T0 de fábrica persistido:** o threshold de fábrica capturado é
+  salvo no `stock.txt` e reusado na próxima carga. Se o console
+  reiniciar quente (threshold ainda baixado), o payload não confunde
+  o valor baixado com o de fábrica.
+- **Aviso de temperatura alta:** notificação na tela quando a CPU
+  passa de **75 °C** (libera para avisar de novo quando cai abaixo
+  de 72 °C).
+- A curva padrão é a mesma da 1.00.
 
 ## Como funciona
 
 A cada 5 segundos o payload lê a temperatura da CPU e aplica um
 threshold por faixa. O ponto de partida **T0 é lido do seu console** na
 carga — nunca assume o valor do Pro (79 °C) nem de outro modelo.
+
+No modo padrão (**contínuo**, 1.02), o delta sobe suavemente com a
+temperatura (interpolando os valores da tabela abaixo). No modo
+**degraus** (`modo=degraus` no `curve.ini`), o threshold muda por
+faixa, com histerese de 2 °C na troca.
 
 | Temp. CPU | Threshold aplicado |
 |---|---|
@@ -26,6 +68,8 @@ carga — nunca assume o valor do Pro (79 °C) nem de outro modelo.
 | > 75 °C | T0 − 24 |
 
 - **Mínimo absoluto: 50 °C.** O threshold nunca vai abaixo disso.
+- **Histerese de 2 °C:** a faixa só muda quando a temperatura cruza a
+  fronteira com 2 °C de margem, para o cooler não oscilar na borda.
 - O payload só escreve quando o threshold precisa mudar; reaplica a
   cada 60 s por segurança (caso outro app resete o valor).
 - A fan sobe **gradualmente (~1 minuto)**, não de uma vez — é o
@@ -63,13 +107,13 @@ interna do PS4**, na pasta `/data/payloads/`. Colocar o `.elf` numa
 pasta `payloads` no pendrive **não funciona** — é preciso copiar o
 arquivo para dentro do console primeiro.
 
-1. Baixe o `FanCurve-Payload-1.00.elf` (abaixo, em
+1. Baixe o `FanCurve-Payload-1.02.elf` (abaixo, em
    [Releases](https://github.com/ItsNotNILO/FanCurve/releases)
    ou neste repositório) e copie para o pendrive.
 2. Plugue o pendrive no PS4, com o GoldHEN ativo.
 3. Abra o **PS4-Xplorer**.
 4. Aperte o direcional para a **esquerda** para abrir o pendrive
-   (`/mnt/usb0`) e ache o `FanCurve-Payload-1.00.elf`.
+   (`/mnt/usb0`) e ache o `FanCurve-Payload-1.02.elf`.
 5. Aperte **Triângulo** (menu) e escolha **Copiar**.
 6. Navegue até `/data`. Se não existir uma pasta chamada `payloads`
    dentro de `/data`, crie uma (**Triângulo → Criar pasta →
@@ -82,7 +126,7 @@ arquivo para dentro do console primeiro.
 
 1. Com o GoldHEN ativo, abra o menu do GoldHEN.
 2. **Utilities → PayLoader → LaunchPad**.
-3. Selecione o `FanCurve-Payload-1.00.elf` e aperte **X**.
+3. Selecione o `FanCurve-Payload-1.02.elf` e aperte **X**.
 4. Vai aparecer a notificação **"FanCurve ativo - T0 __ °C"**.
    Pronto — a curva já está funcionando.
 
@@ -101,7 +145,7 @@ Se preferir, envie o `.elf` para o BinLoader do GoldHEN (porta
 de payload (NetCat GUI, PS4 Payload Sender, etc.):
 
 ```sh
-orbis-deploy -h <IP-DO-PS4> -p 9021 FanCurve-Payload-1.00.elf
+orbis-deploy -h <IP-DO-PS4> -p 9021 FanCurve-Payload-1.02.elf
 ```
 
 ## Ajustando a curva
@@ -237,14 +281,15 @@ cd FanCurve && make
 ```
 
 Compila com o `orbis-clang` do SDK (clang 18 + lld). O binário é um
-ELF 64-bit PIE x86-64. O `FanCurve-Payload-1.00.elf` que acompanha o
-repositório é o binário testado no console real (md5
-`710ce745d35d14e26be4f852814d18bc`).
+ELF 64-bit PIE x86-64. O `FanCurve-Payload-1.02.elf` que acompanha o
+repositório é o binário da 1.02 (md5
+`ac3757207385639943c86f874793501b`). A 1.01, testada no console real, tem
+md5 `23cfca29ee7989c064891c4fa019a405`; a 1.00, `710ce745d35d14e26be4f852814d18bc`.
 
 ## Arquivos do projeto
 
 ```
-FanCurve-Payload-1.00.elf   payload pronto para carregar (testado)
+FanCurve-Payload-1.02.elf   payload pronto para carregar (testado)
 main.c                      o payload (C, ps4-payload-dev/sdk)
 Makefile                    build com o SDK
 curve.ini                   curva padrao

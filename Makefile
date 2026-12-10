@@ -1,4 +1,4 @@
-# FanCurve Payload 1.00 - Makefile
+# FanCurve Payload 1.01 - Makefile
 # Requer o ps4-payload-dev/sdk v0.9 ou mais recente instalado.
 # Exemplo: export PS4_PAYLOAD_SDK=/opt/ps4-payload-sdk
 
@@ -11,7 +11,7 @@ endif
 
 include $(PS4_PAYLOAD_SDK)/toolchain/orbis.mk
 
-PAYLOAD := FanCurve-Payload-1.00.elf
+PAYLOAD := FanCurve-Payload-1.01.elf
 SRCS    := main.c
 
 CFLAGS  := -Wall -Wextra -Werror -std=c11 -O1 -g

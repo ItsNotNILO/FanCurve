@@ -1,5 +1,9 @@
 /*
- * FanCurve Payload 1.03 - curva de temperatura -> ventoinha (PS4 desbloqueado).
+ * FanCurve Payload 1.04 - curva de temperatura -> ventoinha (PS4 desbloqueado).
+ *
+ * Novidades da 1.04: interface web com layout estilo MSI Afterburner
+ * (tema escuro, medidor circular de temperatura, grafico da curva e
+ * sliders). Mesma curva e mesmo servidor da 1.03.
  *
  * Novidades da 1.03: interface web - o payload serve uma pagina no
  * navegador (PC/celular) para ajustar a curva ao vivo, sem USB nem
@@ -89,7 +93,7 @@ extern uint16_t sceNetHtons(uint16_t hostshort);
 extern int sceNetInit(void);
 extern int sceNetCtlGetInfo(int code, void *info);
 
-#define PAYLOAD_VERSION "1.03"
+#define PAYLOAD_VERSION "1.04"
 #define WORK_DIR "/data/fancurve"
 #define CONFIG_FILE WORK_DIR "/curve.ini"
 #define LOG_FILE WORK_DIR "/fancurve.log"
@@ -1082,11 +1086,13 @@ static int web_write_config(const Curve *c)
 
 /* Monta a pagina HTML com os valores atuais. saved=1 mostra o aviso
  * de "curva salva". Retorna o tamanho escrito. */
+/* Pagina HTML estilo MSI Afterburner (tema escuro, medidor circular,
+ * grafico da curva e sliders). Campos mantidos: d0-d5, min, modo, tabela. */
 static size_t web_page(char *buf, size_t bufsz, int saved)
 {
-    char temp_str[32], target_str[32];
+    char temp_str[16], target_str[16];
     if (g_last_temp_c >= 0)
-        snprintf(temp_str, sizeof(temp_str), "%d &deg;C", g_last_temp_c);
+        snprintf(temp_str, sizeof(temp_str), "%d", g_last_temp_c);
     else
         snprintf(temp_str, sizeof(temp_str), "--");
     int cur_target = -1;
@@ -1095,7 +1101,7 @@ static size_t web_page(char *buf, size_t bufsz, int saved)
         cur_target = curve_target_for_temp(g_last_temp_c, &band, &delta);
     }
     if (cur_target >= 0)
-        snprintf(target_str, sizeof(target_str), "%d &deg;C", cur_target);
+        snprintf(target_str, sizeof(target_str), "%d", cur_target);
     else
         snprintf(target_str, sizeof(target_str), "--");
     const char *saved_msg = saved ? "<p class=\"ok\">Curva salva e aplicada!</p>\n" : "";
@@ -1107,73 +1113,134 @@ static size_t web_page(char *buf, size_t bufsz, int saved)
     const char *chk_t28 = g_curve.table28 ? " checked" : "";
     const char *modo_str = g_curve.continuous ? "continuo" : "degraus";
     int tab_val = g_curve.table28 ? 28 : 10;
+
+    /* Medidor circular: raio 70 -> circunferencia ~440. */
+    int t = g_last_temp_c;
+    if (t < 0) t = 0;
+    if (t > 100) t = 100;
+    int gauge_fill = (t * 440) / 100;
+
+    /* Grafico da curva: temp 50-85 -> x 20-290; delta 0-40 -> y 110-10. */
+    int kd[8] = { g_curve.delta_below55, g_curve.delta_below55,
+                  g_curve.delta_55_60, g_curve.delta_60_65,
+                  g_curve.delta_65_70, g_curve.delta_70_75,
+                  g_curve.delta_above75, g_curve.delta_above75 };
+    int kt[8] = { 50, 55, 60, 65, 70, 75, 80, 85 };
+    char points[256];
+    int px = 0;
+    for (int i = 0; i < 8; i++) {
+        int x = 20 + (kt[i] - 50) * 270 / 35;
+        int y = 110 - (kd[i] * 5) / 2;
+        px += snprintf(points + px, sizeof(points) - (size_t)px, "%d,%d ", x, y);
+    }
+    int ct = g_last_temp_c;
+    if (ct < 50) ct = 50;
+    if (ct > 85) ct = 85;
+    int cur_x = 20 + (ct - 50) * 270 / 35;
+
     return (size_t)snprintf(buf, bufsz,
         "<!DOCTYPE html>\n"
         "<html lang=\"pt-BR\">\n"
-        "<head><meta charset=\"utf-8\">"
-        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-        "<title>FanCurve</title>"
-        "<style>body{font-family:sans-serif;max-width:620px;margin:24px auto;padding:0 16px;color:#222;background:#fff}"
-        "h1{margin-bottom:4px}h2{margin:20px 0 8px;font-size:18px}"
-        ".box{background:#f2f2f2;border-radius:8px;padding:12px 16px;margin:12px 0}"
-        ".ok{color:#0a7a0a;font-weight:bold}"
-        "label{display:block;margin:8px 0}"
-        "input[type=number]{width:64px;padding:4px}"
-        "button{padding:8px 16px;margin:6px 0;cursor:pointer}"
-        ".preset{display:inline-block;margin-right:8px}"
-        "small{color:#666}</style></head>\n"
+        "<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>FanCurve</title><style>"
+        "body{font-family:sans-serif;background:#0b0b0d;color:#d8d8d8;max-width:560px;margin:0 auto;padding:14px}"
+        "h1{font-size:22px;margin:4px 0 2px;color:#fff}.ver{font-size:12px;color:#ff6a00;font-weight:bold}"
+        ".sub{color:#999;font-size:13px;margin:0 0 8px}"
+        ".gauge{text-align:center;margin:6px 0}"
+        ".row{display:flex;gap:8px;margin:10px 0}"
+        ".stat{flex:1;background:#16161a;border:1px solid #26262b;border-radius:8px;padding:8px;text-align:center}"
+        ".stat b{display:block;font-size:18px;color:#fff}"
+        ".stat span{font-size:11px;color:#999}"
+        ".card{background:#16161a;border:1px solid #26262b;border-radius:10px;padding:12px;margin:12px 0}"
+        ".card h2{font-size:15px;margin:0 0 10px;color:#fff}"
+        ".band{display:flex;align-items:center;gap:10px;margin:9px 0}"
+        ".band label{width:72px;font-size:13px;color:#bbb;flex:none}"
+        ".band span{width:32px;text-align:center;font-weight:bold;color:#ff6a00;flex:none}"
+        "input[type=range]{-webkit-appearance:none;appearance:none;flex:1;height:6px;background:#2a2a2e;border-radius:3px;outline:none}"
+        "input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:18px;height:18px;border-radius:50%%;background:#ff6a00;border:2px solid #fff;cursor:pointer}"
+        ".pill{display:inline-block;background:#222226;border:1px solid #333;padding:6px 12px;border-radius:16px;margin:2px;font-size:13px;color:#ddd;cursor:pointer}"
+        "input[type=radio]{width:16px;height:16px;vertical-align:middle}"
+        ".btn{display:inline-block;background:#222226;color:#eee;border:1px solid #444;border-radius:8px;padding:9px 14px;font-size:14px;margin:4px 4px 0 0;cursor:pointer}"
+        ".save{display:block;width:100%%;background:#ff6a00;color:#fff;border:0;border-radius:8px;padding:13px;font-size:17px;font-weight:bold;margin-top:12px;cursor:pointer}"
+        ".ok{color:#4ade80;font-weight:bold}"
+        "small{color:#888}a{color:#ff8c42}"
+        "</style></head>\n"
         "<body>\n"
-        "<h1>FanCurve</h1>\n"
-        "<p>Curva de temperatura -&gt; ventoinha do PS4</p>\n"
-        "<div class=\"box\">\n"
-        "Temperatura: <b>%s</b> &middot; Threshold: <b>%s</b> &middot; T0 (fabrica): <b>%d &deg;C</b><br>\n"
-        "Modo: <b>%s</b> &middot; Via: <b>%s</b>\n"
+        "<h1>FanCurve <span class=\"ver\">v%s</span></h1>\n"
+        "<p class=\"sub\">Curva de temperatura -&gt; ventoinha do PS4</p>\n"
+        "<div class=\"gauge\">"
+        "<svg width=\"180\" height=\"180\" viewBox=\"0 0 180 180\">"
+        "<circle cx=\"90\" cy=\"90\" r=\"70\" fill=\"none\" stroke=\"#222\" stroke-width=\"12\"/>"
+        "<circle cx=\"90\" cy=\"90\" r=\"70\" fill=\"none\" stroke=\"#ff6a00\" stroke-width=\"12\" stroke-linecap=\"round\" stroke-dasharray=\"%d 440\" transform=\"rotate(-90 90 90)\"/>"
+        "<text x=\"90\" y=\"96\" text-anchor=\"middle\" fill=\"#fff\" font-size=\"34\" font-weight=\"bold\">%s &deg;C</text>"
+        "<text x=\"90\" y=\"122\" text-anchor=\"middle\" fill=\"#888\" font-size=\"12\">TEMP</text>"
+        "</svg></div>\n"
+        "<div class=\"row\">"
+        "<div class=\"stat\"><b>%s &deg;C</b><span>Threshold</span></div>"
+        "<div class=\"stat\"><b>%d &deg;C</b><span>T0 fabrica</span></div>"
+        "<div class=\"stat\"><b>%s</b><span>Modo</span></div>"
+        "<div class=\"stat\"><b>%s</b><span>Via</span></div>"
         "</div>\n"
         "%s"
+        "<div class=\"card\"><h2>Grafico da curva</h2>"
+        "<svg width=\"100%%\" viewBox=\"0 0 300 120\" style=\"display:block\">"
+        "<line x1=\"20\" y1=\"110\" x2=\"290\" y2=\"110\" stroke=\"#333\"/>"
+        "<line x1=\"20\" y1=\"10\" x2=\"20\" y2=\"110\" stroke=\"#333\"/>"
+        "<polyline points=\"%s\" fill=\"none\" stroke=\"#ff6a00\" stroke-width=\"2\"/>"
+        "<line x1=\"%d\" y1=\"10\" x2=\"%d\" y2=\"110\" stroke=\"#4ade80\" stroke-dasharray=\"4 3\"/>"
+        "</svg>"
+        "<small>Delta (&deg;C a menos no threshold) por temperatura. Linha verde = temp atual.</small></div>\n"
         "<form method=\"post\" action=\"/save\">\n"
-        "<h2>Curva (delta = quanto o threshold baixa em relacao ao T0)</h2>\n"
-        "<label>Abaixo de 55 &deg;C: <input type=\"number\" name=\"d0\" min=\"0\" max=\"40\" value=\"%d\"> &deg;C</label>\n"
-        "<label>55 a 60 &deg;C: <input type=\"number\" name=\"d1\" min=\"0\" max=\"40\" value=\"%d\"> &deg;C</label>\n"
-        "<label>60 a 65 &deg;C: <input type=\"number\" name=\"d2\" min=\"0\" max=\"40\" value=\"%d\"> &deg;C</label>\n"
-        "<label>65 a 70 &deg;C: <input type=\"number\" name=\"d3\" min=\"0\" max=\"40\" value=\"%d\"> &deg;C</label>\n"
-        "<label>70 a 75 &deg;C: <input type=\"number\" name=\"d4\" min=\"0\" max=\"40\" value=\"%d\"> &deg;C</label>\n"
-        "<label>Acima de 75 &deg;C: <input type=\"number\" name=\"d5\" min=\"0\" max=\"40\" value=\"%d\"> &deg;C</label>\n"
-        "<label>Threshold minimo: <input type=\"number\" name=\"min\" min=\"50\" max=\"80\" value=\"%d\"> &deg;C</label>\n"
-        "<label>Modo: <input type=\"radio\" name=\"modo\" value=\"continuo\"%s> Continua (rampa suave) "
-        "<input type=\"radio\" name=\"modo\" value=\"degraus\"%s> Degraus (faixas de 5 &deg;C)</label>\n"
-        "<label>Tabela: <input type=\"radio\" name=\"tabela\" value=\"10\"%s> 10B (provada) "
-        "<input type=\"radio\" name=\"tabela\" value=\"28\"%s> 28B (experimental, precisa reiniciar o payload)</label>\n"
-        "<button type=\"submit\">Salvar curva</button>\n"
+        "<div class=\"card\"><h2>Curva (delta por faixa)</h2>\n"
+        "<div class=\"band\"><label>&lt;55 &deg;C</label><input type=\"range\" name=\"d0\" min=\"0\" max=\"40\" value=\"%d\" oninput=\"document.getElementById('v0').textContent=this.value\"><span id=\"v0\">%d</span></div>\n"
+        "<div class=\"band\"><label>55-60 &deg;C</label><input type=\"range\" name=\"d1\" min=\"0\" max=\"40\" value=\"%d\" oninput=\"document.getElementById('v1').textContent=this.value\"><span id=\"v1\">%d</span></div>\n"
+        "<div class=\"band\"><label>60-65 &deg;C</label><input type=\"range\" name=\"d2\" min=\"0\" max=\"40\" value=\"%d\" oninput=\"document.getElementById('v2').textContent=this.value\"><span id=\"v2\">%d</span></div>\n"
+        "<div class=\"band\"><label>65-70 &deg;C</label><input type=\"range\" name=\"d3\" min=\"0\" max=\"40\" value=\"%d\" oninput=\"document.getElementById('v3').textContent=this.value\"><span id=\"v3\">%d</span></div>\n"
+        "<div class=\"band\"><label>70-75 &deg;C</label><input type=\"range\" name=\"d4\" min=\"0\" max=\"40\" value=\"%d\" oninput=\"document.getElementById('v4').textContent=this.value\"><span id=\"v4\">%d</span></div>\n"
+        "<div class=\"band\"><label>&gt;75 &deg;C</label><input type=\"range\" name=\"d5\" min=\"0\" max=\"40\" value=\"%d\" oninput=\"document.getElementById('v5').textContent=this.value\"><span id=\"v5\">%d</span></div>\n"
+        "<div class=\"band\"><label>Minimo</label><input type=\"range\" name=\"min\" min=\"50\" max=\"80\" value=\"%d\" oninput=\"document.getElementById('vmin').textContent=this.value\"><span id=\"vmin\">%d</span></div>\n"
+        "</div>\n"
+        "<div class=\"card\"><h2>Modo e tabela</h2>\n"
+        "<label class=\"pill\" for=\"modo_cont\"><input type=\"radio\" id=\"modo_cont\" name=\"modo\" value=\"continuo\"%s> Continua</label>\n"
+        "<label class=\"pill\" for=\"modo_degr\"><input type=\"radio\" id=\"modo_degr\" name=\"modo\" value=\"degraus\"%s> Degraus</label><br>\n"
+        "<label class=\"pill\" for=\"tab_10\"><input type=\"radio\" id=\"tab_10\" name=\"tabela\" value=\"10\"%s> 10B (provada)</label>\n"
+        "<label class=\"pill\" for=\"tab_28\"><input type=\"radio\" id=\"tab_28\" name=\"tabela\" value=\"28\"%s> 28B (experimental)</label>\n"
+        "</div>\n"
+        "<button class=\"save\" type=\"submit\">Salvar curva</button>\n"
         "</form>\n"
-        "<h2>Presets</h2>\n"
-        "<form class=\"preset\" method=\"post\" action=\"/save\">"
+        "<div class=\"card\"><h2>Presets</h2>\n"
+        "<form style=\"display:inline\" method=\"post\" action=\"/save\">"
         "<input type=\"hidden\" name=\"d0\" value=\"0\"><input type=\"hidden\" name=\"d1\" value=\"2\">"
         "<input type=\"hidden\" name=\"d2\" value=\"4\"><input type=\"hidden\" name=\"d3\" value=\"6\">"
         "<input type=\"hidden\" name=\"d4\" value=\"8\"><input type=\"hidden\" name=\"d5\" value=\"10\">"
         "<input type=\"hidden\" name=\"min\" value=\"50\">"
         "<input type=\"hidden\" name=\"modo\" value=\"%s\"><input type=\"hidden\" name=\"tabela\" value=\"%d\">"
-        "<button type=\"submit\">Silencioso</button></form>\n"
-        "<form class=\"preset\" method=\"post\" action=\"/save\">"
+        "<button class=\"btn\" type=\"submit\">Silencioso</button></form>\n"
+        "<form style=\"display:inline\" method=\"post\" action=\"/save\">"
         "<input type=\"hidden\" name=\"d0\" value=\"0\"><input type=\"hidden\" name=\"d1\" value=\"4\">"
         "<input type=\"hidden\" name=\"d2\" value=\"9\"><input type=\"hidden\" name=\"d3\" value=\"14\">"
         "<input type=\"hidden\" name=\"d4\" value=\"19\"><input type=\"hidden\" name=\"d5\" value=\"24\">"
         "<input type=\"hidden\" name=\"min\" value=\"50\">"
         "<input type=\"hidden\" name=\"modo\" value=\"%s\"><input type=\"hidden\" name=\"tabela\" value=\"%d\">"
-        "<button type=\"submit\">Padrao</button></form>\n"
-        "<form class=\"preset\" method=\"post\" action=\"/save\">"
+        "<button class=\"btn\" type=\"submit\">Padrao</button></form>\n"
+        "<form style=\"display:inline\" method=\"post\" action=\"/save\">"
         "<input type=\"hidden\" name=\"d0\" value=\"0\"><input type=\"hidden\" name=\"d1\" value=\"6\">"
         "<input type=\"hidden\" name=\"d2\" value=\"12\"><input type=\"hidden\" name=\"d3\" value=\"18\">"
         "<input type=\"hidden\" name=\"d4\" value=\"24\"><input type=\"hidden\" name=\"d5\" value=\"30\">"
         "<input type=\"hidden\" name=\"min\" value=\"50\">"
         "<input type=\"hidden\" name=\"modo\" value=\"%s\"><input type=\"hidden\" name=\"tabela\" value=\"%d\">"
-        "<button type=\"submit\">Frio</button></form>\n"
+        "<button class=\"btn\" type=\"submit\">Frio</button></form>\n"
+        "</div>\n"
         "<p><a href=\"/\">Atualizar</a> &middot; <a href=\"https://github.com/ItsNotNILO/FanCurve\">FanCurve no GitHub</a></p>\n"
         "<p><small>Interface local (rede domestica, sem senha). Valores limitados: delta 0-40, minimo 50-80 &deg;C. A curva vale em ate 5 s; trocar a tabela exige reiniciar o payload.</small></p>\n"
         "</body></html>\n",
-        temp_str, target_str, g_t0_deg, modo_disp, via_disp, saved_msg,
-        g_curve.delta_below55, g_curve.delta_55_60, g_curve.delta_60_65,
-        g_curve.delta_65_70, g_curve.delta_70_75, g_curve.delta_above75,
-        g_curve.min_threshold,
+        PAYLOAD_VERSION, gauge_fill, temp_str, target_str, g_t0_deg, modo_disp, via_disp, saved_msg, points, cur_x, cur_x,
+        g_curve.delta_below55, g_curve.delta_below55,
+        g_curve.delta_55_60, g_curve.delta_55_60,
+        g_curve.delta_60_65, g_curve.delta_60_65,
+        g_curve.delta_65_70, g_curve.delta_65_70,
+        g_curve.delta_70_75, g_curve.delta_70_75,
+        g_curve.delta_above75, g_curve.delta_above75,
+        g_curve.min_threshold, g_curve.min_threshold,
         chk_cont, chk_degr, chk_t10, chk_t28,
         modo_str, tab_val, modo_str, tab_val, modo_str, tab_val);
 }

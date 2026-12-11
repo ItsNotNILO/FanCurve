@@ -1,5 +1,24 @@
 /*
- * FanCurve Payload 1.04 - curva de temperatura -> ventoinha (PS4 desbloqueado).
+ * FanCurve PS4 Payload 1.09 - curva de temperatura -> ventoinha (PS4 desbloqueado).
+ *
+ * Novidades da 1.09: correcoes da auditoria da 1.08. A pagina web nao
+ * chama mais gmtime ao mesmo tempo que o loop (gmtime_r em tudo) - era
+ * a principal suspeita do congelamento ao abrir a pagina no navegador
+ * do PS4. Abrir a pagina nao mexe mais na histerese (modo degraus). A
+ * restauracao confere so o byte do threshold (sem falso alarme). Um
+ * arquivo stop velho nao derruba mais a carga, e uma segunda instancia
+ * (AutoRun + LaunchPad) sai sem tocar na fan (flock). Buffer da pagina
+ * maior e com limite no retorno. A pagina avisa quando ha versao nova
+ * no GitHub (consulta feita pelo navegador, nao pelo payload).
+ *
+ * Novidades da 1.08: botao "Parar payload" na pagina web (cria o
+ * arquivo stop; o loop restaura o threshold de fabrica e sai) e botao
+ * "Atualizar" com a hora da leitura ao lado do medidor. Nome do app
+ * passa a "FanCurve PS4" (repositorio FanCurve-PS4).
+ *
+ * Novidades da 1.07: fix do favicon - a pagina diz <link rel="icon"
+ * href="data:,"> para o navegador nem pedir o favicon, e o servidor
+ * responde 204 vazio em /favicon.ico. O resto e identico a 1.06.
  *
  * Novidades da 1.04: interface web com layout estilo MSI Afterburner
  * (tema escuro, medidor circular de temperatura, grafico da curva e
@@ -41,11 +60,11 @@
  * A curva padrao e relativa a T0. Minimo absoluto: 50 C (threshold 0
  * faz a fan girar em RPM extremo e pode danificar as pas - Zer0xFF).
  *
- * Parada: nao ha botao OPTIONS num payload. Para parar, crie o arquivo
- * /data/fancurve/stop (via FTP) ou mate o processo pelo PID em
- * /data/fancurve/fancurve.pid - o payload restaura o threshold de
- * fabrica antes de sair. Desligar a fonte da tomada tambem reseta o
- * padrao de fabrica (Zer0xFF).
+ * Parada: nao ha botao OPTIONS num payload. Para parar, use o botao
+ * "Parar payload" na pagina web, crie o arquivo /data/fancurve/stop
+ * (via FTP) ou mate o processo pelo PID em /data/fancurve/fancurve.pid
+ * - o payload restaura o threshold de fabrica antes de sair. Desligar
+ * a fonte da tomada tambem reseta o padrao de fabrica (Zer0xFF).
  *
  * Privilegio: payloads carregados pelo GoldHEN ja rodam com acesso de
  * root; nao ha jailbreak neste codigo (o .pkg usava libjbc, aqui nao
@@ -67,6 +86,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -93,7 +113,7 @@ extern uint16_t sceNetHtons(uint16_t hostshort);
 extern int sceNetInit(void);
 extern int sceNetCtlGetInfo(int code, void *info);
 
-#define PAYLOAD_VERSION "1.07"
+#define PAYLOAD_VERSION "1.09"
 #define WORK_DIR "/data/fancurve"
 #define CONFIG_FILE WORK_DIR "/curve.ini"
 #define LOG_FILE WORK_DIR "/fancurve.log"
@@ -102,6 +122,7 @@ extern int sceNetCtlGetInfo(int code, void *info);
 #define STOCK_FILE WORK_DIR "/stock.txt"
 #define PID_FILE WORK_DIR "/fancurve.pid"
 #define STOP_FILE WORK_DIR "/stop"
+#define LOCK_FILE WORK_DIR "/fancurve.lock"
 
 #define ICC_DEV "/dev/icc_fan"
 #define ICC_SET 0xC01C8F07UL /* set: escreve o perfil */
@@ -125,7 +146,7 @@ extern int sceNetCtlGetInfo(int code, void *info);
 #define WEB_PORT_FIRST 8080 /* primeira porta tentada p/ a interface web */
 #define WEB_PORT_LAST 8082 /* ultima porta tentada */
 #define WEB_REQ_MAX 8192 /* tamanho maximo de uma requisicao HTTP */
-#define WEB_HTML_MAX 8192 /* tamanho maximo da pagina HTML */
+#define WEB_HTML_MAX 12288 /* tamanho maximo da pagina HTML */
 
 /* ------------------------------------------------------------------ */
 /* Curva padrao: deltas RELATIVOS ao T0 lido do console.              */
@@ -188,11 +209,13 @@ static int g_temp_fail = 0;
 static int g_band = -1; /* faixa atual (com histerese); -1 = ainda nao definida */
 static int g_warned_hot = 0; /* 1 = aviso de temperatura alta ja enviado */
 static int g_last_temp_c = -1; /* ultima temperatura lida (p/ a pagina web) */
+static time_t g_last_temp_time = 0; /* quando a ultima temperatura foi lida (p/ a pagina web) */
 static int g_web_port = -1; /* porta da interface web; -1 = desativada */
 static char g_web_ip[32] = ""; /* IP do PS4, se descoberto */
 static int g_web_listen_fd = -1; /* socket de escuta da interface web */
 static volatile int g_web_stop = 0; /* 1 = encerrar o servidor web */
 static volatile sig_atomic_t g_stop_requested = 0;
+static int g_lock_fd = -1; /* trava de instancia unica (flock), aberta a vida toda */
 
 /* ------------------------------------------------------------------ */
 /* Log                                                                */
@@ -211,7 +234,8 @@ static void log_write(const char *level, const char *fmt, ...)
     va_end(ap);
 
     time_t now = time(NULL);
-    struct tm *t = gmtime(&now);
+    struct tm tmv;
+    struct tm *t = gmtime_r(&now, &tmv);
     if (t)
         fprintf(g_log, "[%04d-%02d-%02d %02d:%02d:%02d] [%-5s] %s\n",
                 t->tm_year + 1900, t->tm_mon + 1, t->tm_mday,
@@ -270,15 +294,13 @@ typedef struct {
 _Static_assert(sizeof(SceNotificationRequest) == 0xC30,
                "SceNotificationRequest tem que ter 0xC30 bytes");
 
-static void notify(const char *fmt, ...)
+static void vnotify(int delay_us, const char *fmt, va_list ap)
 {
     char text[0x400];
-    va_list ap;
-    va_start(ap, fmt);
     vsnprintf(text, sizeof(text), fmt, ap);
-    va_end(ap);
 
-    sceKernelUsleep(2000000); /* 2 s p/ a ShellUI acompanhar */
+    if (delay_us > 0)
+        sceKernelUsleep((unsigned int)delay_us); /* p/ a ShellUI acompanhar */
 
     SceNotificationRequest req;
     memset(&req, 0, sizeof(req));
@@ -289,6 +311,24 @@ static void notify(const char *fmt, ...)
     strncpy(req.icon_uri, "cxml://psnotification/tex_icon_system",
             sizeof(req.icon_uri) - 1);
     sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
+}
+
+/* Notificacao com espera de 2 s (inicializacao, p/ a ShellUI acompanhar). */
+static void notify(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vnotify(2000000, fmt, ap);
+    va_end(ap);
+}
+
+/* Notificacao imediata (durante a operacao: nao trava o loop da fan). */
+static void notify_fast(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vnotify(0, fmt, ap);
+    va_end(ap);
 }
 
 /* ------------------------------------------------------------------ */
@@ -475,7 +515,7 @@ static int restore_stock(void)
             log_write("ERRO", "restauracao (tabela): releitura falhou");
             return -1;
         }
-        if (memcmp(back, g_stock_table28, TABLE_BYTES) != 0) {
+        if (rd32le(back + TABLE_D0_OFF) != rd32le(g_stock_table28 + TABLE_D0_OFF)) {
             log_write("ERRO", "restauracao (tabela): verificacao falhou");
             return -1;
         }
@@ -491,7 +531,7 @@ static int restore_stock(void)
         log_write("ERRO", "restauracao: releitura falhou");
         return -1;
     }
-    if (memcmp(back, g_stock_profile10, PROFILE_BYTES) != 0) {
+    if (back[TEMP_BYTE] != g_stock_profile10[TEMP_BYTE]) {
         log_write("ERRO", "restauracao: verificacao falhou");
         return -1;
     }
@@ -541,7 +581,7 @@ static int read_cpu_temp(int *temp_c)
 static void curve_fprint(FILE *f, const Curve *c)
 {
     fprintf(f,
-        "# FanCurve - curva temperatura -> threshold da ventoinha\n"
+        "# FanCurve PS4 - curva temperatura -> threshold da ventoinha\n"
         "# delta = quantos graus ABAIXO do threshold de fabrica (T0) aplicar.\n"
         "# T0 e lido do console a cada carga; nunca assuma o valor de outro modelo.\n"
         "# Edite os deltas e salve: o payload rele a cada ciclo, sem reiniciar.\n"
@@ -764,7 +804,7 @@ static void check_hot_warning(int temp_c)
     if (!g_warned_hot && temp_c >= WARN_TEMP) {
         g_warned_hot = 1;
         log_write("AVISO", "temperatura alta: %d C (aviso em %d C)", temp_c, WARN_TEMP);
-        notify("FanCurve: atencao, PS4 a %d C.", temp_c);
+        notify_fast("FanCurve PS4: atencao, PS4 a %d C.", temp_c);
     } else if (g_warned_hot && temp_c <= WARN_CLEAR) {
         g_warned_hot = 0;
         log_write("INFO", "temperatura voltou a %d C; aviso de calor liberado", temp_c);
@@ -779,7 +819,8 @@ static void status_write(int temp_c, int band, int target_deg)
     if (!f)
         return;
     time_t now = time(NULL);
-    struct tm *t = gmtime(&now);
+    struct tm tmv;
+    struct tm *t = gmtime_r(&now, &tmv);
     if (t)
         fprintf(f, "%04d-%02d-%02d %02d:%02d:%02d UTC | ",
                 t->tm_year + 1900, t->tm_mon + 1, t->tm_mday,
@@ -808,8 +849,9 @@ static void stock_save(const uint8_t p10[PROFILE_BYTES], int t0_deg)
         return;
     }
     time_t now = time(NULL);
-    struct tm *t = gmtime(&now);
-    fprintf(sf, "FanCurve Payload %s - threshold de fabrica capturado na carga\n",
+    struct tm tmv;
+    struct tm *t = gmtime_r(&now, &tmv);
+    fprintf(sf, "FanCurve PS4 Payload %s - threshold de fabrica capturado na carga\n",
             PAYLOAD_VERSION);
     if (t)
         fprintf(sf, "data (UTC): %04d-%02d-%02d %02d:%02d:%02d\n",
@@ -1127,12 +1169,24 @@ static size_t web_page(char *buf, size_t bufsz, int saved)
     int cur_target = -1;
     if (g_t0_deg > 0 && g_last_temp_c >= 0) {
         int band = -1, delta = 0;
+        /* curve_target_for_temp avanca a histerese (g_band) no modo
+           degraus; a pagina e so exibicao e nao pode mexer no estado
+           de controle do loop. Salva e restaura. */
+        int saved_band = g_band;
         cur_target = curve_target_for_temp(g_last_temp_c, &band, &delta);
+        g_band = saved_band;
     }
     if (cur_target >= 0)
         snprintf(target_str, sizeof(target_str), "%d", cur_target);
     else
         snprintf(target_str, sizeof(target_str), "--");
+    char time_str[16] = "--:--:--";
+    time_t lt = g_last_temp_time;
+    if (lt > 0) {
+        struct tm tmv;
+        struct tm *tt = gmtime_r(&lt, &tmv);
+        if (tt) snprintf(time_str, sizeof(time_str), "%02d:%02d:%02d", tt->tm_hour, tt->tm_min, tt->tm_sec);
+    }
     const char *saved_msg = saved ? "<p class=\"ok\">Curva salva e aplicada!</p>\n" : "";
     const char *modo_disp = g_curve.continuous ? "continua" : "degraus";
     const char *via_disp = g_use_table ? "tabela 28B" : "legado 10B";
@@ -1184,10 +1238,10 @@ static size_t web_page(char *buf, size_t bufsz, int saved)
     if (ct > 85) ct = 85;
     int cur_x = 20 + (ct - 50) * 270 / 35;
 
-    return (size_t)snprintf(buf, bufsz,
+    int n = snprintf(buf, bufsz,
         "<!DOCTYPE html>\n"
         "<html lang=\"pt-BR\">\n"
-        "<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><link rel=\"icon\" href=\"data:,\"><title>FanCurve</title><style>"
+        "<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><link rel=\"icon\" href=\"data:,\"><title>FanCurve PS4</title><style>"
         "body{font-family:sans-serif;background:#0b0b0d;color:#d8d8d8;max-width:560px;margin:0 auto;padding:14px}"
         "h1{font-size:22px;margin:4px 0 2px;color:#fff}.ver{font-size:12px;color:#ff6a00;font-weight:bold}"
         ".sub{color:#999;font-size:13px;margin:0 0 8px}"
@@ -1213,8 +1267,9 @@ static size_t web_page(char *buf, size_t bufsz, int saved)
         "small{color:#888}a{color:#ff8c42}"
         "</style></head>\n"
         "<body>\n"
-        "<h1>FanCurve <span class=\"ver\">v%s</span></h1>\n"
+        "<h1>FanCurve PS4 <span class=\"ver\">v%s</span></h1>\n"
         "<p class=\"sub\">Curva de temperatura -&gt; ventoinha do PS4</p>\n"
+        "<div id=\"upd\" style=\"display:none;background:#3a2a00;border:1px solid #ff6a00;border-radius:8px;padding:10px;margin:10px 0\"></div>\n"
         "<div class=\"gauge\">"
         "<svg width=\"180\" height=\"180\" viewBox=\"0 0 180 180\">"
         "<circle cx=\"90\" cy=\"90\" r=\"70\" fill=\"none\" stroke=\"#222\" stroke-width=\"12\"/>"
@@ -1222,6 +1277,7 @@ static size_t web_page(char *buf, size_t bufsz, int saved)
         "<text x=\"90\" y=\"96\" text-anchor=\"middle\" fill=\"#fff\" font-size=\"34\" font-weight=\"bold\">%s &deg;C</text>"
         "<text x=\"90\" y=\"122\" text-anchor=\"middle\" fill=\"#888\" font-size=\"12\">TEMP</text>"
         "</svg></div>\n"
+        "<p style=\"text-align:center;margin:0 0 6px\"><small>Leitura as %s (UTC)</small> &nbsp;<a class=\"btn\" href=\"/\">Atualizar</a></p>\n"
         "<div class=\"row\">"
         "<div class=\"stat\"><b>%s &deg;C</b><span>Threshold</span></div>"
         "<div class=\"stat\"><b>%d &deg;C</b><span>T0 fabrica</span></div>"
@@ -1279,10 +1335,28 @@ static size_t web_page(char *buf, size_t bufsz, int saved)
         "<input type=\"hidden\" name=\"modo\" value=\"%s\"><input type=\"hidden\" name=\"tabela\" value=\"%d\">"
         "<button class=\"%s\" type=\"submit\">Frio</button></form>\n"
         "</div>\n"
-        "<p><a href=\"/\">Atualizar</a> &middot; <a href=\"https://github.com/ItsNotNILO/FanCurve\">FanCurve no GitHub</a></p>\n"
+        "<div class=\"card\"><h2>Parar o payload</h2>\n"
+        "<p><small>Restaura o threshold de fabrica e encerra o payload. Para ligar de novo, rode pelo LaunchPad.</small></p>\n"
+        "<form method=\"post\" action=\"/stop\"><button class=\"btn\" type=\"submit\" style=\"border-color:#c0392b;color:#ff6b5e\">Parar payload</button></form>\n"
+        "</div>\n"
+        "<p><a href=\"/\">Atualizar</a> &middot; <a href=\"https://github.com/ItsNotNILO/FanCurve\">FanCurve PS4 no GitHub</a></p>\n"
         "<p><small>Interface local (rede domestica, sem senha). Valores limitados: delta 0-40, minimo 50-80 &deg;C. A curva vale em ate 5 s; trocar a tabela exige reiniciar o payload.</small></p>\n"
+        "<script>\n"
+        "setTimeout(function(){try{\n"
+        "if(!window.fetch)return;\n"
+        "var CUR='%s';\n"
+        "function cmp(a,b){var x=a.split('.'),y=b.split('.');for(var i=0;i<3;i++){var d=(parseInt(x[i]||'0',10)||0)-(parseInt(y[i]||'0',10)||0);if(d)return d;}return 0;}\n"
+        "fetch('https://api.github.com/repos/ItsNotNILO/FanCurve-PS4/releases/latest').then(function(r){return r.json();}).then(function(j){\n"
+        "if(!j||!j.tag_name||!j.html_url)return;\n"
+        "var latest=String(j.tag_name).replace(/^v/,'');\n"
+        "if(!/^[0-9.]+$/.test(latest))return;\n"
+        "if(String(j.html_url).indexOf('https://github.com/')!==0)return;\n"
+        "if(cmp(latest,CUR)>0){var d=document.getElementById('upd');if(d){d.innerHTML='Nova versao disponivel: <b>'+latest+'</b> (voce esta na '+CUR+'). <a href=\"'+j.html_url+'\">Baixar no GitHub</a>';d.style.display='block';}}\n"
+        "}).catch(function(){});\n"
+        "}catch(e){}},600);\n"
+        "</script>\n"
         "</body></html>\n",
-        PAYLOAD_VERSION, gauge_fill, temp_str, target_str, g_t0_deg, modo_disp, via_disp, saved_msg, points, cur_x, cur_x,
+        PAYLOAD_VERSION, gauge_fill, temp_str, time_str, target_str, g_t0_deg, modo_disp, via_disp, saved_msg, points, cur_x, cur_x,
         g_curve.delta_below55, g_curve.delta_below55,
         g_curve.delta_55_60, g_curve.delta_55_60,
         g_curve.delta_60_65, g_curve.delta_60_65,
@@ -1292,7 +1366,10 @@ static size_t web_page(char *buf, size_t bufsz, int saved)
         g_curve.min_threshold, g_curve.min_threshold,
         cls_cont, chk_cont, cls_degr, chk_degr, cls_t10, chk_t10, cls_t28, chk_t28,
         preset_msg,
-        modo_str, tab_val, cls_sil, modo_str, tab_val, cls_pad, modo_str, tab_val, cls_fri);
+        modo_str, tab_val, cls_sil, modo_str, tab_val, cls_pad, modo_str, tab_val, cls_fri, PAYLOAD_VERSION);
+    if (n < 0) return 0;
+    if ((size_t)n >= bufsz) return bufsz - 1; /* truncado: nunca passa do buffer */
+    return (size_t)n;
 }
 
 /* Envia tudo (repete send ate completar ou falhar). */
@@ -1413,6 +1490,31 @@ static void web_handle_client(int fd)
         return;
     }
 
+    if (strcmp(method, "POST") == 0 && strcmp(path, "/stop") == 0) {
+        /* Responde primeiro e so depois cria o arquivo stop: o loop
+           principal ve o arquivo em ate 500 ms, restaura o threshold de
+           fabrica, notifica e sai. O arquivo e o mesmo mecanismo de
+           parada ja usado via FTP/sinal. */
+        const char *stop_html =
+            "<!DOCTYPE html>\n<html lang=\"pt-BR\">\n<head><meta charset=\"utf-8\">"
+            "<title>FanCurve PS4</title></head>\n"
+            "<body style=\"font-family:sans-serif;background:#0b0b0d;color:#d8d8d8;padding:14px\">"
+            "<h1>FanCurve PS4</h1>"
+            "<p>O payload esta parando. O threshold de fabrica sera restaurado.</p>"
+            "<p>A pagina sai do ar quando o payload encerrar.</p>"
+            "</body></html>\n";
+        char hdr[128];
+        int h = snprintf(hdr, sizeof(hdr),
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+            "Content-Length: %zu\r\nConnection: close\r\n\r\n", strlen(stop_html));
+        if (h > 0) web_send_all(fd, hdr, (size_t)h);
+        web_send_str(fd, stop_html);
+        FILE *sf = fopen(STOP_FILE, "w");
+        if (sf) fclose(sf);
+        log_write("INFO", "web: parada pedida pela pagina (arquivo stop criado)");
+        return;
+    }
+
     /* Favicon: o navegador do PS4 pede /favicon.ico a cada abertura e o
        servidor atende uma conexao por vez, entao o pedido somava uma
        espera inteira ao carregamento. A pagina ja diz <link rel="icon"
@@ -1501,10 +1603,10 @@ static void web_start(void)
 
     if (g_web_ip[0]) {
         log_write("INFO", "web: interface em http://%s:%d/", g_web_ip, g_web_port);
-        notify("FanCurve web: http://%s:%d/", g_web_ip, g_web_port);
+        notify("FanCurve PS4 web: http://%s:%d/", g_web_ip, g_web_port);
     } else {
         log_write("INFO", "web: interface na porta %d (veja o IP em Configuracoes > Rede)", g_web_port);
-        notify("FanCurve web na porta %d.", g_web_port);
+        notify("FanCurve PS4 web na porta %d.", g_web_port);
     }
 }
 
@@ -1518,8 +1620,25 @@ int main(void)
     signal(SIGHUP, on_stop_signal);
 
     mkdir(WORK_DIR, 0777);
+
+    /* Uma instancia so: se outro FanCurve ja esta rodando (AutoRun +
+       rodar de novo pelo LaunchPad), sai sem tocar na fan. O flock e
+       liberado pelo kernel quando o processo morre, entao nao sobra
+       trava velha depois de um crash ou falta de luz. Se o flock nao
+       for suportado, segue sem a trava (comportamento anterior). */
+    g_lock_fd = open(LOCK_FILE, O_CREAT | O_RDWR, 0644);
+    if (g_lock_fd >= 0 && flock(g_lock_fd, LOCK_EX | LOCK_NB) != 0 &&
+        errno == EWOULDBLOCK) {
+        notify("FanCurve PS4 ja esta rodando.");
+        return 0;
+    }
+    /* Um stop presente na carga e sempre velho (a instancia anterior
+       ja morreu); nao pode derrubar esta carga. */
+    if (access(STOP_FILE, F_OK) == 0)
+        unlink(STOP_FILE);
+
     g_log = fopen(LOG_FILE, "a");
-    log_write("INFO", "FanCurve Payload %s iniciando", PAYLOAD_VERSION);
+    log_write("INFO", "FanCurve PS4 Payload %s iniciando", PAYLOAD_VERSION);
 
     /* PID para encerrar o payload por sinal (SIGTERM/SIGINT/SIGHUP). */
     FILE *pf = fopen(PID_FILE, "w");
@@ -1537,14 +1656,14 @@ int main(void)
     }
     if (g_icc_fd < 0) {
         log_write("ERRO", "nao consegui abrir %s", ICC_DEV);
-        notify("FanCurve: nao consegui abrir /dev/icc_fan.");
+        notify("FanCurve PS4: nao consegui abrir /dev/icc_fan.");
         if (g_log) fclose(g_log);
         return 1;
     }
     log_write("INFO", "%s aberto (fd %d)", ICC_DEV, g_icc_fd);
 
     if (capture_stock() != 0) {
-        notify("FanCurve: nao consegui ler o threshold atual.");
+        notify("FanCurve PS4: nao consegui ler o threshold atual.");
         close(g_icc_fd);
         if (g_log) fclose(g_log);
         return 1;
@@ -1586,9 +1705,11 @@ int main(void)
     }
     if (have_temp)
         status_write(temp_c, band, target);
-    if (have_temp)
+    if (have_temp) {
         g_last_temp_c = temp_c;
-    notify("FanCurve ativo - T0 %d C.", g_t0_deg);
+        g_last_temp_time = time(NULL);
+    }
+    notify("FanCurve PS4 ativo - T0 %d C.", g_t0_deg);
     log_write("INFO", "loop ativo: ciclo %d s, reaplicacao %d s, pare com %s",
               LOOP_SEC, REAPPLY_SEC, STOP_FILE);
     web_start(); /* interface web (nao bloqueia; falha silenciosa) */
@@ -1627,6 +1748,7 @@ int main(void)
         }
         g_temp_fail = 0;
         g_last_temp_c = temp_c;
+        g_last_temp_time = time(NULL);
 
         check_hot_warning(temp_c);
 
@@ -1667,16 +1789,16 @@ stop:
     if (g_web_listen_fd >= 0)
         sceNetSocketClose(g_web_listen_fd);
     if (restore_stock() == 0) {
-        notify("FanCurve: threshold restaurado p/ %d C.", g_t0_deg);
+        notify_fast("FanCurve PS4: threshold restaurado p/ %d C.", g_t0_deg);
     } else {
-        notify("FanCurve: FALHA ao restaurar - desligue a fonte p/ resetar.");
+        notify_fast("FanCurve PS4: FALHA ao restaurar - desligue a fonte p/ resetar.");
     }
     if (stop_by_file)
         unlink(STOP_FILE);
     unlink(PID_FILE);
     if (g_icc_fd >= 0)
         close(g_icc_fd);
-    log_write("INFO", "FanCurve Payload encerrado");
+    log_write("INFO", "FanCurve PS4 Payload encerrado");
     if (g_log)
         fclose(g_log);
     return 0;

@@ -24,7 +24,8 @@ normalmente.
 > atual na página (fica laranja o botão do preset ativo), deixa a opção
 > selecionada (modo/tabela) laranja e aumenta os botões e os rádios, pra
 > o clique não falhar no navegador do PS4; validada em laboratório —
-> 116 testes de lógica — e o teste no console está pendente. A 1.06
+> 116 testes de lógica — mas no console ela travava e reiniciava o PS4
+> de vez em quando. A 1.06
 > corrige um travamento: o log era escrito pelo loop da fan e pela
 > thread web ao mesmo tempo, sem trava, e isso corrompia o arquivo e
 > derrubava o processo; agora o log tem mutex. Validada em laboratório
@@ -33,7 +34,57 @@ normalmente.
 > sem mais travamento/reinício). A 1.07 corrige a demora da página (o
 > navegador pedia o favicon a cada abertura e o servidor atende uma
 > conexão por vez); validada em laboratório — 125 testes de lógica —
-> e aprovada para publicação.)
+> e aprovada para publicação. A 1.08 trouxe o botão Atualizar com a
+> hora da leitura e o botão Parar payload na página; nos testes ela
+> travou o PS4 algumas vezes, e a investigação mostrou que o problema
+> era rodar duas versões ao mesmo tempo (a antiga no AutoRun e a nova
+> por cima pelo LaunchPad, disputando o log) somado ao navegador do
+> PS4, que é lento e frágil. A 1.09 traz as correções de uma auditoria
+> completa do código, trava de instância única e aviso de versão nova
+> na página; validada em laboratório — 148 testes de lógica — e no
+> console, com uma instância só (página na porta 8080) aberta pelo
+> celular/PC, funcionando normal. As versões 1.05 e 1.08, que tinham
+> sido puladas, foram publicadas depois só para completar a sequência
+> e deixar a evolução transparente; use sempre a mais nova.)
+
+## Novidades da 1.09
+
+- **Correções de uma auditoria completa do código:** a página web não
+  chama mais `gmtime` ao mesmo tempo que o loop principal (agora é
+  `gmtime_r` em tudo, sem chamada de hora concorrente); abrir a página
+  não mexe mais na histerese do modo Degraus (antes a exibição avançava
+  o estado de controle); a restauração do threshold de fábrica confere
+  só o byte do threshold, sem falso alarme de "FALHA ao restaurar"; um
+  arquivo `stop` velho não derruba mais a carga; o buffer da página
+  cresceu (12 KB) e o retorno é limitado, sem risco de estouro; os
+  avisos de calor e de parada não travam mais o loop por 2 s.
+- **Instância única:** se outro FanCurve já está rodando (AutoRun +
+  rodar de novo pelo LaunchPad), a nova instância sai sem tocar na fan
+  (trava com `flock`, liberada pelo kernel quando o processo morre).
+  Rodar duas versões ao mesmo tempo disputando o log era o que travava
+  o PS4 nos testes da 1.08 — deixe **uma versão só no AutoRun** e não
+  rode outra por cima da que já está ativa.
+- **Aviso de versão nova na página:** a página consulta o GitHub (pelo
+  navegador do celular/PC, não pelo payload) e mostra um aviso quando
+  há uma release mais nova, com link para baixar. O payload **não**
+  baixa nem instala nada sozinho — atualizar continua sendo copiar o
+  `.elf` novo, como sempre.
+- **Controlar pelo celular/PC é o recomendado** (ver "Interface web"
+  abaixo): página rápida e sliders/cliques precisos. O navegador do
+  próprio PS4 é antigo, lento e frágil.
+
+## Novidades da 1.08
+
+> Publicada para completar a sequência e deixar a evolução
+> transparente. Foi substituída pela 1.09 (que tem as correções acima);
+> **use a 1.09**.
+
+- **Botão Atualizar com a hora da leitura** ao lado do medidor, para
+  reler a temperatura sem recarregar a página inteira no escuro.
+- **Botão Parar payload** na página: restaura o threshold de fábrica e
+  encerra o payload, sem precisar criar o arquivo `stop` na mão.
+- **Nome "FanCurve PS4"** no título/cabeçalho da página, nas
+  notificações e no log.
 
 ## Novidades da 1.07
 
@@ -62,6 +113,10 @@ normalmente.
   escritas concorrentes no laboratório, sem nenhuma linha corrompida.
 
 ## Novidades da 1.05
+
+> Publicada para completar a sequência e deixar a evolução
+> transparente. Esta versão **travava e reiniciava o PS4** de vez em
+> quando (corrigido na 1.06); **não use** — prefira a 1.09.
 
 - **Preset atual marcado:** a página agora mostra **“Preset atual:
   Silencioso / Padrão / Frio”** e deixa o botão do preset ativo em
@@ -123,7 +178,7 @@ também abre a página, mas é antigo e lento, e às vezes o clique nas
 opções não registra de primeira. Para ajustar a curva, prefira o
 celular/PC.
 
-1. Carregue a 1.07 pelo LaunchPad (AutoRun com Quadrado, como antes).
+1. Carregue a 1.09 pelo LaunchPad (AutoRun com Quadrado, como antes).
 2. Descubra o endereço da página:
    - Ao carregar, aparece uma notificação na tela do PS4 com o
      endereço pronto, no formato **“FanCurve web:
@@ -237,13 +292,13 @@ interna do PS4**, na pasta `/data/payloads/`. Colocar o `.elf` numa
 pasta `payloads` no pendrive **não funciona** — é preciso copiar o
 arquivo para dentro do console primeiro.
 
-1. Baixe o `FanCurve-Payload-1.07.elf` (abaixo, em
+1. Baixe o `FanCurve-Payload-1.09.elf` (abaixo, em
    [Releases](https://github.com/ItsNotNILO/FanCurve-PS4/releases)
    ou neste repositório) e copie para o pendrive.
 2. Plugue o pendrive no PS4, com o GoldHEN ativo.
 3. Abra o **PS4-Xplorer**.
 4. Aperte o direcional para a **esquerda** para abrir o pendrive
-   (`/mnt/usb0`) e ache o `FanCurve-Payload-1.07.elf`.
+   (`/mnt/usb0`) e ache o `FanCurve-Payload-1.09.elf`.
 5. Aperte **Triângulo** (menu) e escolha **Copiar**.
 6. Navegue até `/data`. Se não existir uma pasta chamada `payloads`
    dentro de `/data`, crie uma (**Triângulo → Criar pasta →
@@ -256,7 +311,7 @@ arquivo para dentro do console primeiro.
 
 1. Com o GoldHEN ativo, abra o menu do GoldHEN.
 2. **Utilities → PayLoader → LaunchPad**.
-3. Selecione o `FanCurve-Payload-1.07.elf` e aperte **X**.
+3. Selecione o `FanCurve-Payload-1.09.elf` e aperte **X**.
 4. Vai aparecer a notificação **"FanCurve ativo - T0 __ °C"**.
    Pronto — a curva já está funcionando.
 
@@ -275,7 +330,7 @@ Se preferir, envie o `.elf` para o BinLoader do GoldHEN (porta
 de payload (NetCat GUI, PS4 Payload Sender, etc.):
 
 ```sh
-orbis-deploy -h <IP-DO-PS4> -p 9021 FanCurve-Payload-1.07.elf
+orbis-deploy -h <IP-DO-PS4> -p 9021 FanCurve-Payload-1.09.elf
 ```
 
 ## Ajustando a curva
@@ -411,9 +466,12 @@ cd FanCurve && make
 ```
 
 Compila com o `orbis-clang` do SDK (clang 18 + lld). O binário é um
-ELF 64-bit PIE x86-64. O `FanCurve-Payload-1.07.elf` que acompanha o
-repositório é o binário da 1.07 (md5
-`a5b9be76489f9a62fa0d2ee685d7e4a0`). A 1.06, com o log thread-safe (mutex),
+ELF 64-bit PIE x86-64. O `FanCurve-Payload-1.09.elf` que acompanha o
+repositório é o binário da 1.09 (md5
+`3abe0e393714222edeb3b280b57105e6`). A 1.08, com o botão Atualizar e o
+Parar payload, tem md5 `2ecc9f1723103caf5d38c2112fdf3fdf`; a 1.07, com o
+fix do favicon, tem md5 `a5b9be76489f9a62fa0d2ee685d7e4a0`. A 1.06, com o
+log thread-safe (mutex),
 tem md5 `20cb376c17900ed9db9013148c13d949`; a 1.05, com o preset atual marcado
 e os cliques maiores, tem md5 `791cf017ee8eb9ff4069b49cbb4d9496`; a 1.04,
 cuja interface web e o botão Degraus foram confirmados no console, tem md5
@@ -425,7 +483,7 @@ a 1.00, `710ce745d35d14e26be4f852814d18bc`.
 ## Arquivos do projeto
 
 ```
-FanCurve-Payload-1.07.elf   payload pronto para carregar (1.07)
+FanCurve-Payload-1.09.elf   payload pronto para carregar (1.09)
 main.c                      o payload (C, ps4-payload-dev/sdk)
 Makefile                    build com o SDK
 curve.ini                   curva padrao

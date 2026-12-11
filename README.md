@@ -45,7 +45,31 @@ normalmente.
 > console, com uma instância só (página na porta 8080) aberta pelo
 > celular/PC, funcionando normal. As versões 1.05 e 1.08, que tinham
 > sido puladas, foram publicadas depois só para completar a sequência
-> e deixar a evolução transparente; use sempre a mais nova.)
+> e deixar a evolução transparente. A 1.10 traz o medidor ao vivo na
+> página (atualiza sozinho a cada 5 s, sem recarregar), log menos
+> verboso, releitura do `curve.ini` só quando o arquivo muda e aviso
+> quando o Mínimo está acima do T0 de fábrica; validada em
+> laboratório — 174 testes de lógica — e no console, funcionando
+> normal. Use sempre a mais nova.)
+
+## Novidades da 1.10
+
+- **Medidor ao vivo:** a página atualiza temperatura, threshold, hora
+  da leitura e a linha verde do gráfico **sozinha, a cada 5 s**, sem
+  recarregar e sem apagar o que você estiver editando nos sliders
+  (consulta leve a `/status`; o botão Atualizar continua lá). No
+  navegador do PS4, se a consulta não for suportada, a página
+  funciona como antes.
+- **Aviso de Mínimo acima do T0:** se o slider **Mínimo** ficar acima
+  do T0 de fábrica, a curva não faz efeito (o threshold fica no
+  padrão de fábrica) — agora a página mostra um aviso laranja e o log
+  registra, em vez de simplesmente não acontecer nada.
+- **Log menos verboso:** sem os dumps hexadecimais a cada aplicação
+  nem a linha de reaplicação de 60 s; o log só registra quando o
+  threshold muda de verdade (e os eventos importantes).
+- **curve.ini só quando muda:** o arquivo de configuração só é relido
+  quando muda de verdade (salvar pela página continua valendo em até
+  5 s, como sempre).
 
 ## Novidades da 1.09
 
@@ -77,7 +101,7 @@ normalmente.
 
 > Publicada para completar a sequência e deixar a evolução
 > transparente. Foi substituída pela 1.09 (que tem as correções acima);
-> **use a 1.09**.
+> **use a 1.10**.
 
 - **Botão Atualizar com a hora da leitura** ao lado do medidor, para
   reler a temperatura sem recarregar a página inteira no escuro.
@@ -116,7 +140,7 @@ normalmente.
 
 > Publicada para completar a sequência e deixar a evolução
 > transparente. Esta versão **travava e reiniciava o PS4** de vez em
-> quando (corrigido na 1.06); **não use** — prefira a 1.09.
+> quando (corrigido na 1.06); **não use** — prefira a 1.10.
 
 - **Preset atual marcado:** a página agora mostra **“Preset atual:
   Silencioso / Padrão / Frio”** e deixa o botão do preset ativo em
@@ -178,7 +202,7 @@ também abre a página, mas é antigo e lento, e às vezes o clique nas
 opções não registra de primeira. Para ajustar a curva, prefira o
 celular/PC.
 
-1. Carregue a 1.09 pelo LaunchPad (AutoRun com Quadrado, como antes).
+1. Carregue a 1.10 pelo LaunchPad (AutoRun com Quadrado, como antes).
 2. Descubra o endereço da página:
    - Ao carregar, aparece uma notificação na tela do PS4 com o
      endereço pronto, no formato **“FanCurve web:
@@ -292,13 +316,13 @@ interna do PS4**, na pasta `/data/payloads/`. Colocar o `.elf` numa
 pasta `payloads` no pendrive **não funciona** — é preciso copiar o
 arquivo para dentro do console primeiro.
 
-1. Baixe o `FanCurve-Payload-1.09.elf` (abaixo, em
+1. Baixe o `FanCurve-Payload-1.10.elf` (abaixo, em
    [Releases](https://github.com/ItsNotNILO/FanCurve-PS4/releases)
    ou neste repositório) e copie para o pendrive.
 2. Plugue o pendrive no PS4, com o GoldHEN ativo.
 3. Abra o **PS4-Xplorer**.
 4. Aperte o direcional para a **esquerda** para abrir o pendrive
-   (`/mnt/usb0`) e ache o `FanCurve-Payload-1.09.elf`.
+   (`/mnt/usb0`) e ache o `FanCurve-Payload-1.10.elf`.
 5. Aperte **Triângulo** (menu) e escolha **Copiar**.
 6. Navegue até `/data`. Se não existir uma pasta chamada `payloads`
    dentro de `/data`, crie uma (**Triângulo → Criar pasta →
@@ -311,7 +335,7 @@ arquivo para dentro do console primeiro.
 
 1. Com o GoldHEN ativo, abra o menu do GoldHEN.
 2. **Utilities → PayLoader → LaunchPad**.
-3. Selecione o `FanCurve-Payload-1.09.elf` e aperte **X**.
+3. Selecione o `FanCurve-Payload-1.10.elf` e aperte **X**.
 4. Vai aparecer a notificação **"FanCurve ativo - T0 __ °C"**.
    Pronto — a curva já está funcionando.
 
@@ -330,7 +354,7 @@ Se preferir, envie o `.elf` para o BinLoader do GoldHEN (porta
 de payload (NetCat GUI, PS4 Payload Sender, etc.):
 
 ```sh
-orbis-deploy -h <IP-DO-PS4> -p 9021 FanCurve-Payload-1.09.elf
+orbis-deploy -h <IP-DO-PS4> -p 9021 FanCurve-Payload-1.10.elf
 ```
 
 ## Ajustando a curva
@@ -466,9 +490,11 @@ cd FanCurve && make
 ```
 
 Compila com o `orbis-clang` do SDK (clang 18 + lld). O binário é um
-ELF 64-bit PIE x86-64. O `FanCurve-Payload-1.09.elf` que acompanha o
-repositório é o binário da 1.09 (md5
-`3abe0e393714222edeb3b280b57105e6`). A 1.08, com o botão Atualizar e o
+ELF 64-bit PIE x86-64. O `FanCurve-Payload-1.10.elf` que acompanha o
+repositório é o binário da 1.10 (md5
+`5e7a6927e322627d4b66327ac2576095`). A 1.09, com as correções da
+auditoria e a instância única, tem md5
+`3abe0e393714222edeb3b280b57105e6`. A 1.08, com o botão Atualizar e o
 Parar payload, tem md5 `2ecc9f1723103caf5d38c2112fdf3fdf`; a 1.07, com o
 fix do favicon, tem md5 `a5b9be76489f9a62fa0d2ee685d7e4a0`. A 1.06, com o
 log thread-safe (mutex),
@@ -483,7 +509,7 @@ a 1.00, `710ce745d35d14e26be4f852814d18bc`.
 ## Arquivos do projeto
 
 ```
-FanCurve-Payload-1.09.elf   payload pronto para carregar (1.09)
+FanCurve-Payload-1.10.elf   payload pronto para carregar (1.10)
 main.c                      o payload (C, ps4-payload-dev/sdk)
 Makefile                    build com o SDK
 curve.ini                   curva padrao

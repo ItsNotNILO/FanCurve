@@ -1,5 +1,13 @@
 /*
- * FanCurve PS4 Payload 1.09 - curva de temperatura -> ventoinha (PS4 desbloqueado).
+ * FanCurve PS4 Payload 1.10 - curva de temperatura -> ventoinha (PS4 desbloqueado).
+ *
+ * Novidades da 1.10: medidor da pagina atualiza sozinho a cada 5 s
+ * (consulta leve a /status, sem recarregar a pagina nem apagar o que
+ * esta sendo editado nos sliders); log menos verboso (sem os dumps
+ * hexadecimais a cada aplicacao nem linha de reaplicacao); o curve.ini
+ * so e relido quando o arquivo muda (mtime/tamanho/inode); aviso na
+ * pagina e no log se o Minimo estiver acima do T0 de fabrica (nesse
+ * caso a curva nao faz efeito).
  *
  * Novidades da 1.09: correcoes da auditoria da 1.08. A pagina web nao
  * chama mais gmtime ao mesmo tempo que o loop (gmtime_r em tudo) - era
@@ -113,7 +121,7 @@ extern uint16_t sceNetHtons(uint16_t hostshort);
 extern int sceNetInit(void);
 extern int sceNetCtlGetInfo(int code, void *info);
 
-#define PAYLOAD_VERSION "1.09"
+#define PAYLOAD_VERSION "1.10"
 #define WORK_DIR "/data/fancurve"
 #define CONFIG_FILE WORK_DIR "/curve.ini"
 #define LOG_FILE WORK_DIR "/fancurve.log"
@@ -216,6 +224,11 @@ static int g_web_listen_fd = -1; /* socket de escuta da interface web */
 static volatile int g_web_stop = 0; /* 1 = encerrar o servidor web */
 static volatile sig_atomic_t g_stop_requested = 0;
 static int g_lock_fd = -1; /* trava de instancia unica (flock), aberta a vida toda */
+static time_t g_curve_mtime = 0; /* stat do curve.ini na ultima leitura */
+static long g_curve_size = -1;
+static unsigned long g_curve_ino = 0;
+static int g_curve_stat_valid = 0;
+static int g_min_warned = 0; /* aviso "Minimo acima do T0" ja registrado */
 
 /* ------------------------------------------------------------------ */
 /* Log                                                                */
@@ -430,7 +443,6 @@ static int apply_table(int target_deg)
         log_write("ERRO", "tabela 28B: leitura falhou");
         return -1;
     }
-    log_hex("INFO", "tabela antes", cur, TABLE_BYTES);
     uint32_t old_d0 = rd32le(cur + TABLE_D0_OFF);
     uint32_t new_d0 = ((uint32_t)target_deg << 8) | (old_d0 & 0xFF);
     if (new_d0 == 0) {
@@ -449,7 +461,6 @@ static int apply_table(int target_deg)
         log_write("ERRO", "tabela 28B: releitura falhou");
         return -1;
     }
-    log_hex("INFO", "tabela depois", back, TABLE_BYTES);
     if (rd32le(back + TABLE_D0_OFF) != new_d0) {
         log_write("ERRO", "tabela 28B: verificacao falhou (lido 0x%08X, esperado 0x%08X)",
                   rd32le(back + TABLE_D0_OFF), new_d0);
@@ -467,7 +478,6 @@ static int apply_profile10(int target_deg)
         log_write("ERRO", "legado: leitura falhou");
         return -1;
     }
-    log_hex("INFO", "ICC antes", cur, PROFILE_BYTES);
     uint8_t set[PROFILE_BYTES];
     memcpy(set, cur, PROFILE_BYTES);
     set[TEMP_BYTE] = (uint8_t)target_deg;
@@ -480,7 +490,6 @@ static int apply_profile10(int target_deg)
         log_write("ERRO", "legado: releitura falhou");
         return -1;
     }
-    log_hex("INFO", "ICC depois", back, PROFILE_BYTES);
     if (back[TEMP_BYTE] != (uint8_t)target_deg) {
         log_write("ERRO", "legado: verificacao falhou (lido %d, esperado %d)",
                   back[TEMP_BYTE], target_deg);
@@ -676,6 +685,33 @@ static void curve_load(void)
                   g_curve.min_threshold);
         g_curve_logged = g_curve;
     }
+}
+
+/* Rele o curve.ini so se o arquivo mudou (mtime, tamanho ou inode).
+ * Salvar pela pagina grava via rename, entao o inode muda a cada
+ * salvamento; editar na mao muda mtime/tamanho. Retorna 1 se releu. */
+static int curve_maybe_reload(void)
+{
+    struct stat st;
+    if (stat(CONFIG_FILE, &st) != 0) {
+        if (g_curve_stat_valid) {
+            g_curve_stat_valid = 0;
+            curve_load(); /* arquivo sumiu: volta ao padrao */
+            return 1;
+        }
+        return 0;
+    }
+    if (!g_curve_stat_valid || st.st_mtime != g_curve_mtime ||
+        (long)st.st_size != g_curve_size ||
+        (unsigned long)st.st_ino != g_curve_ino) {
+        g_curve_mtime = st.st_mtime;
+        g_curve_size = (long)st.st_size;
+        g_curve_ino = (unsigned long)st.st_ino;
+        g_curve_stat_valid = 1;
+        curve_load();
+        return 1;
+    }
+    return 0;
 }
 
 /* Faixa 0..5 a partir da temperatura. */
@@ -1155,6 +1191,21 @@ static int web_write_config(const Curve *c)
     return 0;
 }
 
+/* Threshold alvo para a temperatura atual, sem mexer no estado de
+ * controle: curve_target_for_temp avanca a histerese (g_band) no modo
+ * degraus, entao salva e restaura. -1 se nao ha leitura ou T0 ainda.
+ * Usado pela pagina e pelo /status (medidor ao vivo). */
+static int current_target_deg(void)
+{
+    if (g_t0_deg <= 0 || g_last_temp_c < 0)
+        return -1;
+    int band = -1, delta = 0;
+    int saved_band = g_band;
+    int target = curve_target_for_temp(g_last_temp_c, &band, &delta);
+    g_band = saved_band;
+    return target;
+}
+
 /* Monta a pagina HTML com os valores atuais. saved=1 mostra o aviso
  * de "curva salva". Retorna o tamanho escrito. */
 /* Pagina HTML estilo MSI Afterburner (tema escuro, medidor circular,
@@ -1166,16 +1217,7 @@ static size_t web_page(char *buf, size_t bufsz, int saved)
         snprintf(temp_str, sizeof(temp_str), "%d", g_last_temp_c);
     else
         snprintf(temp_str, sizeof(temp_str), "--");
-    int cur_target = -1;
-    if (g_t0_deg > 0 && g_last_temp_c >= 0) {
-        int band = -1, delta = 0;
-        /* curve_target_for_temp avanca a histerese (g_band) no modo
-           degraus; a pagina e so exibicao e nao pode mexer no estado
-           de controle do loop. Salva e restaura. */
-        int saved_band = g_band;
-        cur_target = curve_target_for_temp(g_last_temp_c, &band, &delta);
-        g_band = saved_band;
-    }
+    int cur_target = current_target_deg();
     if (cur_target >= 0)
         snprintf(target_str, sizeof(target_str), "%d", cur_target);
     else
@@ -1188,6 +1230,14 @@ static size_t web_page(char *buf, size_t bufsz, int saved)
         if (tt) snprintf(time_str, sizeof(time_str), "%02d:%02d:%02d", tt->tm_hour, tt->tm_min, tt->tm_sec);
     }
     const char *saved_msg = saved ? "<p class=\"ok\">Curva salva e aplicada!</p>\n" : "";
+    char warn_buf[384] = "";
+    if (g_t0_deg > 0 && g_curve.min_threshold > g_t0_deg)
+        snprintf(warn_buf, sizeof(warn_buf),
+            "<div style=\"background:#3a2a00;border:1px solid #ff6a00;border-radius:8px;padding:10px;margin:10px 0\">"
+            "Atencao: o <b>Minimo</b> (%d &deg;C) esta acima do T0 de fabrica (%d &deg;C). "
+            "Assim a curva nao faz efeito e o threshold fica no padrao de fabrica. "
+            "Baixe o Minimo para abaixo de %d &deg;C.</div>\n",
+            g_curve.min_threshold, g_t0_deg, g_t0_deg);
     const char *modo_disp = g_curve.continuous ? "continua" : "degraus";
     const char *via_disp = g_use_table ? "tabela 28B" : "legado 10B";
     const char *chk_cont = g_curve.continuous ? " checked" : "";
@@ -1273,24 +1323,25 @@ static size_t web_page(char *buf, size_t bufsz, int saved)
         "<div class=\"gauge\">"
         "<svg width=\"180\" height=\"180\" viewBox=\"0 0 180 180\">"
         "<circle cx=\"90\" cy=\"90\" r=\"70\" fill=\"none\" stroke=\"#222\" stroke-width=\"12\"/>"
-        "<circle cx=\"90\" cy=\"90\" r=\"70\" fill=\"none\" stroke=\"#ff6a00\" stroke-width=\"12\" stroke-linecap=\"round\" stroke-dasharray=\"%d 440\" transform=\"rotate(-90 90 90)\"/>"
-        "<text x=\"90\" y=\"96\" text-anchor=\"middle\" fill=\"#fff\" font-size=\"34\" font-weight=\"bold\">%s &deg;C</text>"
+        "<circle id=\"garc\" cx=\"90\" cy=\"90\" r=\"70\" fill=\"none\" stroke=\"#ff6a00\" stroke-width=\"12\" stroke-linecap=\"round\" stroke-dasharray=\"%d 440\" transform=\"rotate(-90 90 90)\"/>"
+        "<text id=\"gtemp\" x=\"90\" y=\"96\" text-anchor=\"middle\" fill=\"#fff\" font-size=\"34\" font-weight=\"bold\">%s &deg;C</text>"
         "<text x=\"90\" y=\"122\" text-anchor=\"middle\" fill=\"#888\" font-size=\"12\">TEMP</text>"
         "</svg></div>\n"
-        "<p style=\"text-align:center;margin:0 0 6px\"><small>Leitura as %s (UTC)</small> &nbsp;<a class=\"btn\" href=\"/\">Atualizar</a></p>\n"
+        "<p style=\"text-align:center;margin:0 0 6px\"><small id=\"gtime\">Leitura as %s (UTC)</small> &nbsp;<a class=\"btn\" href=\"/\">Atualizar</a></p>\n"
         "<div class=\"row\">"
-        "<div class=\"stat\"><b>%s &deg;C</b><span>Threshold</span></div>"
+        "<div class=\"stat\"><b id=\"gthr\">%s &deg;C</b><span>Threshold</span></div>"
         "<div class=\"stat\"><b>%d &deg;C</b><span>T0 fabrica</span></div>"
         "<div class=\"stat\"><b>%s</b><span>Modo</span></div>"
         "<div class=\"stat\"><b>%s</b><span>Via</span></div>"
         "</div>\n"
+        "%s"
         "%s"
         "<div class=\"card\"><h2>Grafico da curva</h2>"
         "<svg width=\"100%%\" viewBox=\"0 0 300 120\" style=\"display:block\">"
         "<line x1=\"20\" y1=\"110\" x2=\"290\" y2=\"110\" stroke=\"#333\"/>"
         "<line x1=\"20\" y1=\"10\" x2=\"20\" y2=\"110\" stroke=\"#333\"/>"
         "<polyline points=\"%s\" fill=\"none\" stroke=\"#ff6a00\" stroke-width=\"2\"/>"
-        "<line x1=\"%d\" y1=\"10\" x2=\"%d\" y2=\"110\" stroke=\"#4ade80\" stroke-dasharray=\"4 3\"/>"
+        "<line id=\"gline\" x1=\"%d\" y1=\"10\" x2=\"%d\" y2=\"110\" stroke=\"#4ade80\" stroke-dasharray=\"4 3\"/>"
         "</svg>"
         "<small>Delta (&deg;C a menos no threshold) por temperatura. Linha verde = temp atual.</small></div>\n"
         "<form method=\"post\" action=\"/save\">\n"
@@ -1339,7 +1390,7 @@ static size_t web_page(char *buf, size_t bufsz, int saved)
         "<p><small>Restaura o threshold de fabrica e encerra o payload. Para ligar de novo, rode pelo LaunchPad.</small></p>\n"
         "<form method=\"post\" action=\"/stop\"><button class=\"btn\" type=\"submit\" style=\"border-color:#c0392b;color:#ff6b5e\">Parar payload</button></form>\n"
         "</div>\n"
-        "<p><a href=\"/\">Atualizar</a> &middot; <a href=\"https://github.com/ItsNotNILO/FanCurve\">FanCurve PS4 no GitHub</a></p>\n"
+        "<p><a href=\"/\">Atualizar</a> &middot; <a href=\"https://github.com/ItsNotNILO/FanCurve-PS4\">FanCurve PS4 no GitHub</a></p>\n"
         "<p><small>Interface local (rede domestica, sem senha). Valores limitados: delta 0-40, minimo 50-80 &deg;C. A curva vale em ate 5 s; trocar a tabela exige reiniciar o payload.</small></p>\n"
         "<script>\n"
         "setTimeout(function(){try{\n"
@@ -1355,8 +1406,22 @@ static size_t web_page(char *buf, size_t bufsz, int saved)
         "}).catch(function(){});\n"
         "}catch(e){}},600);\n"
         "</script>\n"
+        "<script>\n"
+        "setInterval(function(){try{\n"
+        "if(!window.fetch)return;\n"
+        "fetch('/status').then(function(r){return r.json();}).then(function(j){\n"
+        "if(!j)return;\n"
+        "var t=j.temp,thr=j.thr;\n"
+        "var gt=document.getElementById('gtemp');if(gt)gt.textContent=(t>=0?t:'--')+' \\u00b0C';\n"
+        "var ga=document.getElementById('garc');if(ga){var f=t<0?0:(t>100?100:t);ga.setAttribute('stroke-dasharray',Math.round(f*440/100)+' 440');}\n"
+        "var gh=document.getElementById('gthr');if(gh)gh.textContent=(thr>=0?thr:'--')+' \\u00b0C';\n"
+        "var gm=document.getElementById('gtime');if(gm&&j.time)gm.textContent='Leitura as '+j.time+' (UTC)';\n"
+        "var gl=document.getElementById('gline');if(gl&&t>=0){var ct=t<50?50:(t>85?85:t);var x=Math.round(20+(ct-50)*270/35);gl.setAttribute('x1',x);gl.setAttribute('x2',x);}\n"
+        "}).catch(function(){});\n"
+        "}catch(e){}},5000);\n"
+        "</script>\n"
         "</body></html>\n",
-        PAYLOAD_VERSION, gauge_fill, temp_str, time_str, target_str, g_t0_deg, modo_disp, via_disp, saved_msg, points, cur_x, cur_x,
+        PAYLOAD_VERSION, gauge_fill, temp_str, time_str, target_str, g_t0_deg, modo_disp, via_disp, warn_buf, saved_msg, points, cur_x, cur_x,
         g_curve.delta_below55, g_curve.delta_below55,
         g_curve.delta_55_60, g_curve.delta_55_60,
         g_curve.delta_60_65, g_curve.delta_60_65,
@@ -1512,6 +1577,31 @@ static void web_handle_client(int fd)
         FILE *sf = fopen(STOP_FILE, "w");
         if (sf) fclose(sf);
         log_write("INFO", "web: parada pedida pela pagina (arquivo stop criado)");
+        return;
+    }
+
+    /* Medidor ao vivo: a pagina consulta /status a cada 5 s e atualiza
+       temperatura/threshold/hora sem recarregar (nao apaga os sliders
+       em edicao). Resposta pequena em JSON. */
+    if (strcmp(method, "GET") == 0 && strcmp(path, "/status") == 0) {
+        char time_str[16] = "--:--:--";
+        time_t lt = g_last_temp_time;
+        if (lt > 0) {
+            struct tm tmv;
+            struct tm *tt = gmtime_r(&lt, &tmv);
+            if (tt) snprintf(time_str, sizeof(time_str), "%02d:%02d:%02d",
+                             tt->tm_hour, tt->tm_min, tt->tm_sec);
+        }
+        char json[128];
+        int j = snprintf(json, sizeof(json),
+            "{\"temp\":%d,\"thr\":%d,\"time\":\"%s\"}",
+            g_last_temp_c, current_target_deg(), time_str);
+        char hdr[192];
+        int h = snprintf(hdr, sizeof(hdr),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            "Content-Length: %d\r\nConnection: close\r\n\r\n", j > 0 ? j : 0);
+        if (h > 0) web_send_all(fd, hdr, (size_t)h);
+        if (j > 0) web_send_all(fd, json, (size_t)j);
         return;
     }
 
@@ -1732,7 +1822,16 @@ int main(void)
             continue;
         last_tick = now;
 
-        curve_load(); /* rele o config: ajuste sem reiniciar */
+        curve_maybe_reload(); /* rele o config so se o arquivo mudou */
+        if (g_t0_deg > 0 && g_curve.min_threshold > g_t0_deg) {
+            if (!g_min_warned) {
+                log_write("AVISO", "minimo %d C acima do T0 %d C: a curva nao faz efeito",
+                          g_curve.min_threshold, g_t0_deg);
+                g_min_warned = 1;
+            }
+        } else {
+            g_min_warned = 0;
+        }
 
         have_temp = (read_cpu_temp(&temp_c) == 0);
         if (!have_temp) {
@@ -1768,8 +1867,6 @@ int main(void)
                     else
                         log_write("INFO", "temp %d C continua -> threshold %d C (T0 %d - %d)",
                                   temp_c, target, g_t0_deg, delta);
-                } else {
-                    log_write("INFO", "reaplicacao de seguranca: threshold %d C", target);
                 }
                 g_applied_deg = target;
                 last_apply = now;

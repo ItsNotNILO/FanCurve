@@ -115,15 +115,28 @@ laranja; **Salvar curva** grava o `curve.ini` e a nova curva
 vale em até 5 s, sem reiniciar. Trocar a tabela (10B/28B) exige
 reiniciar o payload.
 
+**Recomendado: controlar pelo celular ou PC.** O ajuste é o mesmo,
+mas no navegador do celular/PC a página carrega rápido e os sliders
+e botões respondem com precisão — dá pra arrastar o slider até o
+valor exato e o clique sempre registra. O navegador do próprio PS4
+também abre a página, mas é antigo e lento, e às vezes o clique nas
+opções não registra de primeira. Para ajustar a curva, prefira o
+celular/PC.
+
 1. Carregue a 1.07 pelo LaunchPad (AutoRun com Quadrado, como antes).
-2. Na tela do PS4 aparece a notificação **“FanCurve web:
-   http://IP:8080/”**. Se não aparecer o IP, veja em
-   Configurações → Rede → Ver status da conexão.
-3. No navegador do PC ou do celular (na mesma rede Wi-Fi), abra
-   esse endereço. Dá pra abrir também no próprio navegador do PS4
-   em `http://127.0.0.1:8080/` (ele é lento pra carregar — o
-   navegador do PS4 é antigo e o desenho do medidor/gráfico pesa;
-   a página abre, só demora um pouco).
+2. Descubra o endereço da página:
+   - Ao carregar, aparece uma notificação na tela do PS4 com o
+     endereço pronto, no formato **“FanCurve web:
+     http://192.168.1.50:8080/”** (o número é o IP do seu PS4).
+   - Se a notificação não mostrar o IP, veja em **Configurações →
+     Rede → Ver status da conexão → Endereço IP**. O endereço da
+     página é `http://` + esse IP + `:8080/` (ex.:
+     `http://192.168.1.50:8080/`).
+3. No navegador do celular ou do PC, **na mesma rede Wi-Fi do PS4**,
+   abra esse endereço completo (com `http://` e o `:8080` no fim). No
+   celular, se ele tentar usar os dados móveis, desligue-os para ele
+   ficar no Wi-Fi. Dá pra abrir também no navegador do próprio PS4 em
+   `http://127.0.0.1:8080/`, mas é lento (ver acima).
 4. Ajuste os deltas, o mínimo, o modo e a tabela, e aperte
    **Salvar curva**. A nova curva vale em até 5 s, sem reiniciar.
    Trocar a tabela (10B/28B) exige reiniciar o payload.

@@ -93,7 +93,7 @@ extern uint16_t sceNetHtons(uint16_t hostshort);
 extern int sceNetInit(void);
 extern int sceNetCtlGetInfo(int code, void *info);
 
-#define PAYLOAD_VERSION "1.06"
+#define PAYLOAD_VERSION "1.07"
 #define WORK_DIR "/data/fancurve"
 #define CONFIG_FILE WORK_DIR "/curve.ini"
 #define LOG_FILE WORK_DIR "/fancurve.log"
@@ -1187,7 +1187,7 @@ static size_t web_page(char *buf, size_t bufsz, int saved)
     return (size_t)snprintf(buf, bufsz,
         "<!DOCTYPE html>\n"
         "<html lang=\"pt-BR\">\n"
-        "<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>FanCurve</title><style>"
+        "<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><link rel=\"icon\" href=\"data:,\"><title>FanCurve</title><style>"
         "body{font-family:sans-serif;background:#0b0b0d;color:#d8d8d8;max-width:560px;margin:0 auto;padding:14px}"
         "h1{font-size:22px;margin:4px 0 2px;color:#fff}.ver{font-size:12px;color:#ff6a00;font-weight:bold}"
         ".sub{color:#999;font-size:13px;margin:0 0 8px}"
@@ -1410,6 +1410,17 @@ static void web_handle_client(int fd)
                               "Content-Type: text/plain\r\nContent-Length: 11\r\n"
                               "Connection: close\r\n\r\nsave failed");
         }
+        return;
+    }
+
+    /* Favicon: o navegador do PS4 pede /favicon.ico a cada abertura e o
+       servidor atende uma conexao por vez, entao o pedido somava uma
+       espera inteira ao carregamento. A pagina ja diz <link rel="icon"
+       href="data:,"> para ele nem pedir; se pedir mesmo assim, responde
+       204 vazio na hora, sem corpo e sem bloquear a pagina. */
+    if (strcmp(method, "GET") == 0 && strcmp(path, "/favicon.ico") == 0) {
+        web_send_str(fd, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n"
+                         "Connection: close\r\n\r\n");
         return;
     }
 
